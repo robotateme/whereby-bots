@@ -1,0 +1,82 @@
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const source = require('node:fs').readFileSync('dom.js', 'utf8');
+
+let buttons = [];
+let tiles = [];
+let inputs = [];
+let pointerTarget;
+class Input {
+  set value(name) { this.nameValue = name; }
+  get value() { return this.nameValue; }
+  dispatchEvent() {}
+}
+const el = innerText => ({
+  innerText,
+  getClientRects: () => [1],
+  getAttribute: () => null,
+  getBoundingClientRect: () => ({left: 0, right: 20, top: 0, bottom: 20}),
+  scrollIntoView() { pointerTarget = this; },
+  contains(target) { return this === target; },
+});
+const document = {
+  body: {innerText: ''},
+  elementFromPoint: () => pointerTarget,
+  querySelectorAll: selector => {
+    if (selector.startsWith('button')) return buttons;
+    if (selector === '[data-clientid]') return tiles;
+    if (selector === 'input') return inputs;
+    return [];
+  },
+};
+const step = vm.runInNewContext(source, {
+  document, HTMLInputElement: Input, Event,
+  getComputedStyle: () => ({visibility: 'visible'}),
+  innerWidth: 100, innerHeight: 100,
+});
+const check = (expected, phase = 'join', done = {}, media = false) => {
+  const result = step('Astra', phase, done, media);
+  assert.equal(result.state, expected);
+  return result;
+};
+
+inputs = [Object.assign(new Input(), el(''), {type: 'text', placeholder: 'Your name'})];
+check('NAME');
+assert.equal(inputs[0].value, 'Astra');
+inputs = [];
+buttons = [el('Request permissions')];
+check('REQUEST_MEDIA');
+check('WAIT', 'join', {REQUEST_MEDIA: true});
+buttons = [el('Continue without devices')];
+check('NO_MEDIA');
+check('WAIT', 'join', {}, true);
+buttons = [el('Knock')];
+assert.equal(check('KNOCK').click.x, 10);
+assert.equal(check('WAIT', 'join', {KNOCK: true}).click, undefined);
+document.body.innerText = 'Please wait to be let in...';
+buttons = [];
+check('WAITING_APPROVAL');
+buttons = [el('Knock again')];
+check('WAITING_APPROVAL', 'join', {KNOCK: true});
+check('KNOCK', 'join', {KNOCK: false});
+document.body.innerText = '';
+buttons = [el('Join meeting')];
+check('JOIN');
+buttons = [el('Leave'), el('People')];
+tiles = [el('Astra (you)')];
+check('CONNECTED');
+check('CONNECTED', 'stay');
+buttons.push(el('Unmute microphone'), el('Turn on camera'));
+check('MIC_ON', 'stay', {}, true);
+check('CAMERA_ON', 'stay', {MIC_ON: true}, true);
+document.body.innerText = 'You’ve been removed from the room';
+check('KICKED', 'stay');
+document.body.innerText = 'Your request was denied';
+check('DENIED', 'join');
+document.body.innerText = '';
+tiles = [el('Other (you)')];
+check('WRONG_NAME');
+check('LEAVE', 'leave');
+document.body.innerText = 'You left the meeting';
+check('LEFT', 'leave');
+console.log('DOM fixtures passed');
