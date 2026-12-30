@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"syscall"
 )
 
 func launchConfig() (Config, string, error) {
@@ -27,7 +28,7 @@ func launchConfig() (Config, string, error) {
 	return config, base, err
 }
 
-func execute(config Config, base string, log *slog.Logger) error {
+func execute(ctx context.Context, config Config, base string, log *slog.Logger) error {
 	sessions, err := config.sessions()
 	if err != nil {
 		return err
@@ -40,13 +41,11 @@ func execute(config Config, base string, log *slog.Logger) error {
 	if _, err = os.Stat(bin); err != nil {
 		return fmt.Errorf("run setup-browser first: %w", err)
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer stop()
 	media, err := prepareSessionMedia(ctx, sessions, config.Profile)
 	if err != nil {
 		return err
 	}
-	defer media.cleanup()
+	defer func() { logCleanup(log, "MEDIA_CLEANUP_FAILED", media.cleanup()) }()
 	return runBots(ctx, config.Bot.JoinInterval, bin, media, sessions, config.Profile, log)
 }
 
@@ -65,7 +64,9 @@ func exitCode() int {
 	if file != nil {
 		defer file.Close()
 	}
-	if err := execute(config, base, log); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := execute(ctx, config, base, log); err != nil {
 		log.Error("FAILED", "error", err)
 		return 1
 	}

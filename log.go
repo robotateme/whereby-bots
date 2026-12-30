@@ -26,3 +26,9 @@ func newRunLogger(path string, console io.Writer) (*slog.Logger, *os.File, error
 	runID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), os.Getpid())
 	return slog.New(slog.NewTextHandler(output, nil)).With("run_id", runID), file, nil
 }
+
+func logCleanup(log *slog.Logger, message string, err error) {
+	if err != nil {
+		log.Warn(message, "error", err)
+	}
+}

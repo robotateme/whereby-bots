@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -15,6 +17,8 @@ type fileMedia struct {
 	video string
 	audio string
 }
+
+func (media fileMedia) hasVideo() bool { return media.video != "" }
 
 type mediaInput struct {
 	video string
@@ -73,17 +77,25 @@ func prepareSessionMediaWith(ctx context.Context, sessions []session, prepare fu
 		return preparedMedia{}, err
 	}
 	prepared := preparedMedia{dir: dir, pairs: make(map[mediaInput]fileMedia, len(inputs))}
+	jobs := prepared.plan(inputs)
+	if err := prepareJobs(ctx, jobs, prepare); err != nil {
+		return preparedMedia{}, errors.Join(err, prepared.cleanup())
+	}
+	return prepared, nil
+}
+
+func (prepared preparedMedia) plan(inputs []mediaInput) []mediaJob {
 	videos, audios := make(map[string]string), make(map[string]string)
 	jobs := make([]mediaJob, 0, len(inputs))
 	for _, input := range inputs {
 		var job mediaJob
 		if videos[input.video] == "" {
-			path := filepath.Join(dir, fmt.Sprintf("camera-%d.y4m", len(videos)))
+			path := filepath.Join(prepared.dir, fmt.Sprintf("camera-%d.y4m", len(videos)))
 			videos[input.video] = path
 			job.input.video, job.output.video = input.video, path
 		}
 		if audios[input.audio] == "" {
-			path := filepath.Join(dir, fmt.Sprintf("microphone-%d.wav", len(audios)))
+			path := filepath.Join(prepared.dir, fmt.Sprintf("microphone-%d.wav", len(audios)))
 			audios[input.audio] = path
 			job.input.audio, job.output.audio = input.audio, path
 		}
@@ -92,7 +104,10 @@ func prepareSessionMediaWith(ctx context.Context, sessions []session, prepare fu
 		}
 		prepared.pairs[input] = fileMedia{video: videos[input.video], audio: audios[input.audio]}
 	}
+	return jobs
+}
 
+func prepareJobs(ctx context.Context, jobs []mediaJob, prepare func(context.Context, mediaJob) error) error {
 	errs := make([]error, len(jobs))
 	workers := max(2, min(4, runtime.NumCPU()))
 	sem := make(chan struct{}, workers)
@@ -113,12 +128,11 @@ func prepareSessionMediaWith(ctx context.Context, sessions []session, prepare fu
 
 	for i, err := range errs {
 		if err != nil {
-			prepared.cleanup()
 			input := jobs[i].input
-			return preparedMedia{}, fmt.Errorf("media with video %q and audio %q: %w", input.video, input.audio, err)
+			return fmt.Errorf("media with video %q and audio %q: %w", input.video, input.audio, err)
 		}
 	}
-	return prepared, nil
+	return nil
 }
 
 func (prepared preparedMedia) forInput(input mediaInput) fileMedia {
@@ -132,10 +146,14 @@ func (prepared preparedMedia) forInput(input mediaInput) fileMedia {
 	return prepared.pairs[abs]
 }
 
-func (prepared preparedMedia) cleanup() {
-	if prepared.dir != "" {
-		_ = os.RemoveAll(prepared.dir)
+func (prepared preparedMedia) cleanup() error {
+	if prepared.dir == "" {
+		return nil
 	}
+	if err := os.RemoveAll(prepared.dir); err != nil {
+		return fmt.Errorf("remove temporary media %q: %w", prepared.dir, err)
+	}
+	return nil
 }
 
 func prepareMedia(ctx context.Context, job mediaJob, profile runProfile) error {
@@ -172,17 +190,22 @@ func isStillImage(extension string) bool {
 	}
 }
 
+type cameraFormat struct{ width, height, fps int }
+
+func cameraFormatFor(profile runProfile) cameraFormat {
+	if profile == profileLight {
+		return cameraFormat{width: 320, height: 240, fps: 12}
+	}
+	return cameraFormat{width: 480, height: 360, fps: 15}
+}
+
 func cameraInputArgs(path string, profile runProfile) []string {
 	extension := strings.ToLower(filepath.Ext(path))
 	switch {
 	case extension == ".gif":
 		return []string{"-ignore_loop", "1", "-i", path}
 	case isStillImage(extension):
-		fps := "15"
-		if profile == profileLight {
-			fps = "12"
-		}
-		return []string{"-f", "image2", "-pattern_type", "none", "-framerate", fps, "-i", path}
+		return []string{"-f", "image2", "-pattern_type", "none", "-framerate", strconv.Itoa(cameraFormatFor(profile).fps), "-i", path}
 	default:
 		return []string{"-i", path}
 	}
@@ -190,30 +213,17 @@ func cameraInputArgs(path string, profile runProfile) []string {
 
 func cameraOutputArgs(source, destination string, profile runProfile) []string {
 	extension := strings.ToLower(filepath.Ext(source))
-	fps, width, height := 15, 480, 360
-	if profile == profileLight {
-		fps, width, height = 12, 320, 240
-	}
+	format := cameraFormatFor(profile)
 	args := []string{"-map", "0:V:0", "-an"}
 	const pad = "pad=ceil(iw/2)*2:ceil(ih/2)*2"
-	scale := fmt.Sprintf("scale=w='min(iw,%d)':h='min(ih,%d)':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos", width, height)
+	scale := fmt.Sprintf("scale=w='min(iw,%d)':h='min(ih,%d)':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos", format.width, format.height)
 	switch {
 	case isStillImage(extension):
 		args = append(args, "-vf", pad+","+scale+",setsar=1", "-frames:v", "1")
 	case profile == profileLight:
-		args = append(args, "-vf", fmt.Sprintf("fps=%d,%s,%s,setsar=1", fps, pad, scale))
+		args = append(args, "-vf", fmt.Sprintf("fps=%d,%s,%s,setsar=1", format.fps, pad, scale))
 	case extension == ".gif":
-		args = append(args, "-vf", fmt.Sprintf("fps=%d,%s", fps, pad))
+		args = append(args, "-vf", fmt.Sprintf("fps=%d,%s", format.fps, pad))
 	}
 	return append(args, "-pix_fmt", "yuv420p", "-f", "yuv4mpegpipe", destination)
 }
-
-const fileMediaAudio = `(() => {
-  if (location.origin !== 'https://whereby.com' || !navigator.mediaDevices) return;
-  const capture = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
-  navigator.mediaDevices.getUserMedia = constraints => {
-    if (!constraints?.audio) return capture(constraints);
-    const audio = constraints.audio === true ? {} : constraints.audio;
-    return capture({...constraints, audio: {...audio, echoCancellation: false, noiseSuppression: false, autoGainControl: false}});
-  };
-})();`
