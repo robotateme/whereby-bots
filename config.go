@@ -15,19 +15,36 @@ import (
 
 var roomAddress = regexp.MustCompile(`^https://whereby\.com/[A-Za-z0-9_-]+/?$`)
 
+type BotSettings struct {
+	Nickname      string
+	Room          string
+	Duration      time.Duration
+	JoinTimeout   time.Duration `yaml:"join_timeout"`
+	KnockInterval time.Duration `yaml:"knock_interval"`
+	RejoinOnKick  bool          `yaml:"rejoin_on_kick"`
+}
+
 type Config struct {
 	Bot struct {
-		Nickname      string
-		Room          string
-		Count         int
-		Duration      time.Duration
-		JoinTimeout   time.Duration `yaml:"join_timeout"`
-		JoinInterval  time.Duration `yaml:"join_interval"`
-		KnockInterval time.Duration `yaml:"knock_interval"`
-		RejoinOnKick  bool          `yaml:"rejoin_on_kick"`
+		BotSettings  `yaml:",inline"`
+		Count        int
+		JoinInterval time.Duration `yaml:"join_interval"`
 	}
-	Browser struct{ Headless bool }
-	Media   struct{ File string }
+	Browser      struct{ Headless bool }
+	Media        struct{ File string }
+	BotOverrides map[int]botOverride `yaml:"bot_overrides"`
+	configDir    string
+}
+
+type botOverride struct {
+	Nickname      *string
+	Room          *string
+	Duration      *time.Duration
+	JoinTimeout   *time.Duration `yaml:"join_timeout"`
+	KnockInterval *time.Duration `yaml:"knock_interval"`
+	RejoinOnKick  *bool          `yaml:"rejoin_on_kick"`
+	Browser       struct{ Headless *bool }
+	Media         struct{ File *string }
 }
 
 func loadConfig(path string) (Config, error) {
@@ -45,40 +62,85 @@ func loadConfig(path string) (Config, error) {
 	if err := decoder.Decode(&config); err != nil {
 		return Config{}, fmt.Errorf("decode config %q: %w", path, err)
 	}
-	if config.Media.File != "" && !filepath.IsAbs(config.Media.File) {
-		config.Media.File = filepath.Join(filepath.Dir(path), config.Media.File)
+	config.configDir, err = filepath.Abs(filepath.Dir(path))
+	if err != nil {
+		return Config{}, err
 	}
+	config.Media.File = config.mediaPath(config.Media.File)
 	return config, nil
 }
 
+func (c Config) mediaPath(path string) string {
+	if path == "" {
+		return ""
+	}
+	if filepath.IsAbs(path) {
+		return filepath.Clean(path)
+	}
+	return filepath.Join(c.configDir, path)
+}
+
 type session struct {
-	nickname string
-	address  string
+	BotSettings
+	address   string
+	headless  bool
+	mediaFile string
+}
+
+func valueOr[T any](override *T, fallback T) T {
+	if override != nil {
+		return *override
+	}
+	return fallback
 }
 
 func (c Config) sessions() ([]session, error) {
 	bot := c.Bot
-	if bot.Count <= 0 || bot.KnockInterval <= 0 {
-		return nil, errors.New("check count and knock_interval")
+	if bot.Count <= 0 {
+		return nil, errors.New("count must be positive")
 	}
 	if bot.JoinInterval < 0 {
 		return nil, errors.New("join_interval must be zero or positive")
 	}
-	if !roomAddress.MatchString(bot.Room) {
-		return nil, errors.New("expected https://whereby.com/room")
-	}
-	if strings.TrimSpace(bot.Nickname) == "" || strings.ContainsAny(bot.Nickname, "\r\n\x00") || bot.Duration <= 0 || bot.JoinTimeout <= 0 {
-		return nil, errors.New("check nickname, duration and join_timeout")
+	for index := range c.BotOverrides {
+		if index < 1 || index > bot.Count {
+			return nil, fmt.Errorf("bot_overrides: bot %d is outside 1..%d", index, bot.Count)
+		}
 	}
 
 	var sessions []session
 	for i := range bot.Count {
-		nickname := bot.Nickname
-		if i > 0 {
-			nickname = fmt.Sprintf("%s %d", bot.Nickname, i+1)
+		index := i + 1
+		override := c.BotOverrides[index]
+		settings := BotSettings{
+			Nickname:      valueOr(override.Nickname, bot.Nickname),
+			Room:          valueOr(override.Room, bot.Room),
+			Duration:      valueOr(override.Duration, bot.Duration),
+			JoinTimeout:   valueOr(override.JoinTimeout, bot.JoinTimeout),
+			KnockInterval: valueOr(override.KnockInterval, bot.KnockInterval),
+			RejoinOnKick:  valueOr(override.RejoinOnKick, bot.RejoinOnKick),
 		}
-		query := url.Values{"displayName": {nickname}}.Encode()
-		sessions = append(sessions, session{nickname: nickname, address: bot.Room + "?" + query})
+		if !roomAddress.MatchString(settings.Room) {
+			return nil, fmt.Errorf("bot %d: expected https://whereby.com/room", index)
+		}
+		if strings.TrimSpace(settings.Nickname) == "" || strings.ContainsAny(settings.Nickname, "\r\n\x00") ||
+			settings.Duration <= 0 || settings.JoinTimeout <= 0 || settings.KnockInterval <= 0 {
+			return nil, fmt.Errorf("bot %d: check nickname, duration, join_timeout and knock_interval", index)
+		}
+		if index > 1 && override.Nickname == nil {
+			settings.Nickname = fmt.Sprintf("%s %d", settings.Nickname, index)
+		}
+		mediaFile := c.Media.File
+		if override.Media.File != nil {
+			mediaFile = c.mediaPath(*override.Media.File)
+		}
+		query := url.Values{"displayName": {settings.Nickname}}.Encode()
+		sessions = append(sessions, session{
+			BotSettings: settings,
+			address:     settings.Room + "?" + query,
+			headless:    valueOr(override.Browser.Headless, c.Browser.Headless),
+			mediaFile:   mediaFile,
+		})
 	}
 	return sessions, nil
 }

@@ -37,12 +37,12 @@ func execute() error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	media, err := prepareMedia(ctx, config.Media.File)
+	media, err := prepareSessionMedia(ctx, sessions)
 	if err != nil {
 		return err
 	}
 	defer media.cleanup()
-	return runBots(ctx, config, bin, media, sessions)
+	return runBots(ctx, config.Bot.JoinInterval, bin, media, sessions)
 }
 
 func main() {

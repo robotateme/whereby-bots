@@ -39,8 +39,8 @@ media:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(sessions) != 2 || sessions[0].nickname != "A & B" || !strings.HasSuffix(sessions[0].address, "displayName=A+%26+B") ||
-		sessions[1].nickname != "A & B 2" || !strings.HasSuffix(sessions[1].address, "displayName=A+%26+B+2") {
+	if len(sessions) != 2 || sessions[0].Nickname != "A & B" || !strings.HasSuffix(sessions[0].address, "displayName=A+%26+B") ||
+		sessions[1].Nickname != "A & B 2" || !strings.HasSuffix(sessions[1].address, "displayName=A+%26+B+2") {
 		t.Fatal(sessions)
 	}
 	c.Bot.JoinInterval = -time.Second
@@ -58,6 +58,69 @@ media:
 	}
 	if _, err := loadConfig(path); err == nil || !strings.Contains(err.Error(), "field unknown not found") {
 		t.Fatalf("expected an unknown field error, got %v", err)
+	}
+}
+
+func TestBotOverrides(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	const yaml = `bot:
+  nickname: Guest
+  room: https://whereby.com/common-test-room
+  count: 10
+  duration: 30s
+  join_timeout: 60s
+  rejoin_on_kick: true
+browser:
+  headless: true
+media:
+  file: video/common.mp4
+bot_overrides:
+  10:
+    room: https://whereby.com/another-test-room
+    duration: 10s
+    rejoin_on_kick: false
+    browser:
+      headless: false
+    media:
+      file: video/other.mp4
+`
+	if err := os.WriteFile(path, []byte(yaml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := loadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessions, err := c.sessions()
+	if err != nil || len(sessions) != 10 {
+		t.Fatalf("expected 10 sessions, got %d: %v", len(sessions), err)
+	}
+	for _, session := range sessions[:9] {
+		if session.Room != c.Bot.Room || session.mediaFile != c.Media.File || session.Duration != c.Bot.Duration ||
+			!session.headless || !session.RejoinOnKick {
+			t.Fatalf("default session: %+v", session)
+		}
+	}
+	special := sessions[9]
+	if special.address != "https://whereby.com/another-test-room?displayName=Guest+10" || special.Duration != 10*time.Second ||
+		special.mediaFile != filepath.Join(filepath.Dir(path), "video", "other.mp4") || special.headless || special.RejoinOnKick ||
+		special.JoinTimeout != 60*time.Second || special.KnockInterval != 3*time.Second {
+		t.Fatalf("overridden session: %+v", special)
+	}
+
+	override := c.BotOverrides[10]
+	empty := ""
+	override.Room = nil
+	override.Media.File = &empty
+	c.BotOverrides[10] = override
+	sessions, err = c.sessions()
+	if err != nil || len(sessions) != 10 || sessions[9].mediaFile != "" || sessions[9].Room != c.Bot.Room {
+		t.Fatalf("expected media off and inherited room: %v", err)
+	}
+
+	c.BotOverrides[11] = botOverride{}
+	if _, err := c.sessions(); err == nil {
+		t.Fatal("accepted an override outside the bot count")
 	}
 }
 

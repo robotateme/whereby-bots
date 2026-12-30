@@ -15,6 +15,30 @@ type fileMedia struct {
 	audio string
 }
 
+type preparedMedia map[string]fileMedia
+
+func prepareSessionMedia(ctx context.Context, sessions []session) (preparedMedia, error) {
+	prepared := make(preparedMedia)
+	for _, session := range sessions {
+		if _, exists := prepared[session.mediaFile]; session.mediaFile == "" || exists {
+			continue
+		}
+		media, err := prepareMedia(ctx, session.mediaFile)
+		if err != nil {
+			prepared.cleanup()
+			return nil, fmt.Errorf("media for %q: %w", session.Nickname, err)
+		}
+		prepared[session.mediaFile] = media
+	}
+	return prepared, nil
+}
+
+func (prepared preparedMedia) cleanup() {
+	for _, media := range prepared {
+		media.cleanup()
+	}
+}
+
 func prepareMedia(ctx context.Context, path string) (fileMedia, error) {
 	if path == "" {
 		return fileMedia{}, nil

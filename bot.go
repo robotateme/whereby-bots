@@ -24,13 +24,13 @@ type kicked struct{ remaining time.Duration }
 
 func (k *kicked) Error() string { return "interrupted: KICKED" }
 
-func runBots(ctx context.Context, c Config, bin string, media fileMedia, sessions []session) error {
+func runBots(ctx context.Context, joinInterval time.Duration, bin string, media preparedMedia, sessions []session) error {
 	var group sync.WaitGroup
 	failures := make([]error, len(sessions))
 	for i, session := range sessions {
-		if i > 0 && c.Bot.JoinInterval > 0 {
+		if i > 0 && joinInterval > 0 {
 			select {
-			case <-time.After(c.Bot.JoinInterval):
+			case <-time.After(joinInterval):
 			case <-ctx.Done():
 			}
 		}
@@ -39,9 +39,9 @@ func runBots(ctx context.Context, c Config, bin string, media fileMedia, session
 			break
 		}
 		group.Go(func() {
-			if err := run(ctx, c, bin, media, session); err != nil {
-				slog.Error("SESSION_FAILED", "bot", session.nickname, "error", err)
-				failures[i] = fmt.Errorf("%s: %w", session.nickname, err)
+			if err := run(ctx, bin, media[session.mediaFile], session); err != nil {
+				slog.Error("SESSION_FAILED", "bot", session.Nickname, "error", err)
+				failures[i] = fmt.Errorf("%s: %w", session.Nickname, err)
 			}
 		})
 	}
@@ -49,10 +49,10 @@ func runBots(ctx context.Context, c Config, bin string, media fileMedia, session
 	return errors.Join(failures...)
 }
 
-func run(ctx context.Context, c Config, bin string, media fileMedia, session session) error {
-	log := slog.With("bot", session.nickname)
+func run(ctx context.Context, bin string, media fileMedia, session session) error {
+	log := slog.With("bot", session.Nickname)
 	opts := append([]chromedp.ExecAllocatorOption{}, chromedp.DefaultExecAllocatorOptions[:]...)
-	opts = append(opts, chromedp.ExecPath(bin), chromedp.Flag("headless", c.Browser.Headless), chromedp.Flag("lang", "en-US"), chromedp.Flag("mute-audio", true), chromedp.Flag("disable-extensions", true))
+	opts = append(opts, chromedp.ExecPath(bin), chromedp.Flag("headless", session.headless), chromedp.Flag("lang", "en-US"), chromedp.Flag("mute-audio", true), chromedp.Flag("disable-extensions", true))
 	hasMedia := media.dir != ""
 	if hasMedia {
 		opts = append(opts, chromedp.Flag("use-fake-device-for-media-stream", true),
@@ -86,7 +86,7 @@ func run(ctx context.Context, c Config, bin string, media fileMedia, session ses
 	if err := chromedp.Run(tab, block); err != nil {
 		return err
 	}
-	name, _ := json.Marshal(session.nickname)
+	name, _ := json.Marshal(session.Nickname)
 	step := func(ctx context.Context, phase string, done map[string]bool) (string, error) {
 		flags, _ := json.Marshal(done)
 		exp := fmt.Sprintf("(%s)(%s,%q,%s,%t)", script, name, phase, flags, hasMedia)
@@ -112,17 +112,17 @@ func run(ctx context.Context, c Config, bin string, media fileMedia, session ses
 		}
 		return result.State, nil
 	}
-	remaining := c.Bot.Duration
+	remaining := session.Duration
 	for {
-		join, cancel := context.WithTimeout(tab, c.Bot.JoinTimeout)
+		join, cancel := context.WithTimeout(tab, session.JoinTimeout)
 		log.Info("PAGE_LOADING")
 		err := chromedp.Run(join, chromedp.Navigate(session.address))
 		if err == nil {
-			err = lifecycle(tab, join, remaining, 250*time.Millisecond, c.Bot.KnockInterval, log, step)
+			err = lifecycle(tab, join, remaining, 250*time.Millisecond, session.KnockInterval, log, step)
 		}
 		cancel()
 		var kick *kicked
-		if !c.Bot.RejoinOnKick || !errors.As(err, &kick) || ctx.Err() != nil {
+		if !session.RejoinOnKick || !errors.As(err, &kick) || ctx.Err() != nil {
 			return err
 		}
 		remaining = kick.remaining
