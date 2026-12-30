@@ -18,8 +18,12 @@ func launchConfig() (Config, string, error) {
 	}
 	base := filepath.Dir(exe)
 	path := flag.String("config", filepath.Join(base, "config.yaml"), "YAML path")
+	profile := flag.String("profile", "", "Override YAML profile (standard or light)")
 	flag.Parse()
 	config, err := loadConfig(*path)
+	if *profile != "" {
+		config.Profile = runProfile(*profile)
+	}
 	return config, base, err
 }
 
