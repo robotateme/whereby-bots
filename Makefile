@@ -8,7 +8,7 @@ VIDEO_DIR ?= video-examples
 .PHONY: build setup-browser run webcam test vet check fmt
 
 build:
-	GOOS=linux GOARCH=amd64 CGO_ENABLED=0 $(GO) build -buildvcs=false -o bot .
+	GOOS=linux GOARCH=amd64 CGO_ENABLED=0 $(GO) build -buildvcs=false -ldflags="-s -w" -o bot .
 
 setup-browser:
 	sh setup-browser.sh
