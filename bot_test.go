@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"os"
@@ -127,7 +129,10 @@ bot_overrides:
 func TestKickedKeepsRemainingDuration(t *testing.T) {
 	ctx := context.Background()
 	const duration = time.Second
-	err := lifecycle(ctx, ctx, duration, time.Millisecond, time.Second, slog.Default(), func(_ context.Context, phase string, _ map[string]bool) (string, error) {
+	var output bytes.Buffer
+	log := slog.New(slog.NewJSONHandler(&output, nil))
+	started := time.Now()
+	err := lifecycle(ctx, ctx, duration, time.Millisecond, time.Second, log, func(_ context.Context, phase string, _ map[string]bool) (string, error) {
 		if phase == "join" {
 			return "CONNECTED", nil
 		}
@@ -136,6 +141,24 @@ func TestKickedKeepsRemainingDuration(t *testing.T) {
 	var kick *kicked
 	if !errors.As(err, &kick) || kick.remaining <= 0 || kick.remaining >= duration {
 		t.Fatalf("expected kick with remaining duration, got %v", err)
+	}
+	lines := bytes.Split(bytes.TrimSpace(output.Bytes()), []byte{'\n'})
+	if len(lines) != 2 {
+		t.Fatalf("expected connection and kick events, got %s", &output)
+	}
+	var event struct {
+		Message       string        `json:"msg"`
+		Phase         string        `json:"phase"`
+		DetectedAt    time.Time     `json:"detected_at"`
+		LastConnected time.Time     `json:"last_seen_connected_at"`
+		Remaining     time.Duration `json:"remaining"`
+	}
+	if err := json.Unmarshal(lines[1], &event); err != nil {
+		t.Fatal(err)
+	}
+	if event.Message != "KICKED" || event.Phase != "stay" || event.LastConnected.Before(started) ||
+		event.DetectedAt.Before(event.LastConnected) || event.DetectedAt.After(time.Now()) || event.Remaining != kick.remaining {
+		t.Fatalf("unexpected kick event: %+v", event)
 	}
 }
 

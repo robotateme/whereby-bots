@@ -42,7 +42,7 @@ func execute() error {
 		return err
 	}
 	defer media.cleanup()
-	return runBots(ctx, config.Bot.JoinInterval, bin, media, sessions)
+	return runBots(ctx, config.Bot.JoinInterval, bin, media, sessions, slog.Default())
 }
 
 func main() {

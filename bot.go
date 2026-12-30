@@ -24,7 +24,7 @@ type kicked struct{ remaining time.Duration }
 
 func (k *kicked) Error() string { return "interrupted: KICKED" }
 
-func runBots(ctx context.Context, joinInterval time.Duration, bin string, media preparedMedia, sessions []session) error {
+func runBots(ctx context.Context, joinInterval time.Duration, bin string, media preparedMedia, sessions []session, log *slog.Logger) error {
 	var group sync.WaitGroup
 	failures := make([]error, len(sessions))
 	for i, session := range sessions {
@@ -39,8 +39,9 @@ func runBots(ctx context.Context, joinInterval time.Duration, bin string, media 
 			break
 		}
 		group.Go(func() {
-			if err := run(ctx, bin, media[session.mediaFile], session); err != nil {
-				slog.Error("SESSION_FAILED", "bot", session.Nickname, "error", err)
+			sessionLog := log.With("bot_index", i+1, "bot", session.Nickname, "room", session.Room)
+			if err := run(ctx, bin, media[session.mediaFile], session, sessionLog); err != nil {
+				sessionLog.Error("SESSION_FAILED", "error", err)
 				failures[i] = fmt.Errorf("%s: %w", session.Nickname, err)
 			}
 		})
@@ -49,8 +50,7 @@ func runBots(ctx context.Context, joinInterval time.Duration, bin string, media 
 	return errors.Join(failures...)
 }
 
-func run(ctx context.Context, bin string, media fileMedia, session session) error {
-	log := slog.With("bot", session.Nickname)
+func run(ctx context.Context, bin string, media fileMedia, session session, log *slog.Logger) error {
 	opts := append([]chromedp.ExecAllocatorOption{}, chromedp.DefaultExecAllocatorOptions[:]...)
 	opts = append(opts, chromedp.ExecPath(bin), chromedp.Flag("headless", session.headless), chromedp.Flag("lang", "en-US"), chromedp.Flag("mute-audio", true), chromedp.Flag("disable-extensions", true))
 	hasMedia := media.dir != ""
@@ -87,7 +87,7 @@ func run(ctx context.Context, bin string, media fileMedia, session session) erro
 		return err
 	}
 	name, _ := json.Marshal(session.Nickname)
-	step := func(ctx context.Context, phase string, done map[string]bool) (string, error) {
+	observePage := func(ctx context.Context, phase string, done map[string]bool, log *slog.Logger) (string, error) {
 		flags, _ := json.Marshal(done)
 		exp := fmt.Sprintf("(%s)(%s,%q,%s,%t)", script, name, phase, flags, hasMedia)
 		var result struct {
@@ -113,20 +113,38 @@ func run(ctx context.Context, bin string, media fileMedia, session session) erro
 		return result.State, nil
 	}
 	remaining := session.Duration
-	for {
+	for attempt := 1; ; attempt++ {
+		attemptLog := log.With("attempt", attempt)
+		if attempt > 1 {
+			attemptLog.Info("RECONNECT_ATTEMPT", "remaining", remaining)
+		}
+		connected := false
+		step := func(ctx context.Context, phase string, done map[string]bool) (string, error) {
+			state, err := observePage(ctx, phase, done, attemptLog)
+			if err == nil && phase == "join" && state == "CONNECTED" {
+				connected = true
+				if attempt > 1 {
+					attemptLog.Info("RECONNECT_SUCCEEDED")
+				}
+			}
+			return state, err
+		}
 		join, cancel := context.WithTimeout(tab, session.JoinTimeout)
-		log.Info("PAGE_LOADING")
+		attemptLog.Info("PAGE_LOADING")
 		err := chromedp.Run(join, chromedp.Navigate(session.address))
 		if err == nil {
-			err = lifecycle(tab, join, remaining, 250*time.Millisecond, session.KnockInterval, log, step)
+			err = lifecycle(tab, join, remaining, 250*time.Millisecond, session.KnockInterval, attemptLog, step)
 		}
 		cancel()
+		if attempt > 1 && !connected && err != nil {
+			attemptLog.Warn("RECONNECT_FAILED", "error", err)
+		}
 		var kick *kicked
 		if !session.RejoinOnKick || !errors.As(err, &kick) || ctx.Err() != nil {
 			return err
 		}
 		remaining = kick.remaining
-		log.Info("REJOINING_AFTER_KICK", "remaining", remaining)
+		attemptLog.Info("REJOINING_AFTER_KICK", "next_attempt", attempt+1, "remaining", remaining)
 	}
 }
 
@@ -147,6 +165,10 @@ func lifecycle(root, join context.Context, duration, poll, knockInterval time.Du
 		if err != nil {
 			return fmt.Errorf("%s: %w", phase, err)
 		}
+		if state == "KICKED" {
+			log.Warn("KICKED", "phase", phase, "detected_at", time.Now())
+			return fmt.Errorf("join: %s", state)
+		}
 		if state == "KNOCK" || (state != last && state != "WAIT") {
 			log.Info(state)
 		}
@@ -154,7 +176,7 @@ func lifecycle(root, join context.Context, duration, poll, knockInterval time.Du
 		switch state {
 		case "CONNECTED":
 			goto joined
-		case "DENIED", "KICKED", "LEFT", "WRONG_NAME":
+		case "DENIED", "LEFT", "WRONG_NAME":
 			return fmt.Errorf("join: %s", state)
 		case "KNOCK":
 			nextKnock = time.Now().Add(knockInterval)
@@ -169,6 +191,7 @@ func lifecycle(root, join context.Context, duration, poll, knockInterval time.Du
 	}
 joined:
 	joinedAt := time.Now()
+	lastConnectedAt := joinedAt
 	stay, end := context.WithTimeout(root, duration)
 	defer end()
 	for stay.Err() == nil {
@@ -176,22 +199,30 @@ joined:
 		case <-stay.Done():
 		case <-tick.C:
 			state, err := step(stay, "stay", done)
+			observedAt := time.Now()
+			if err == nil && state == "KICKED" {
+				elapsed := observedAt.Sub(joinedAt)
+				remaining := max(0, duration-elapsed)
+				log.Warn("KICKED", "phase", "stay", "detected_at", observedAt,
+					"last_seen_connected_at", lastConnectedAt, "time_in_room", elapsed, "remaining", remaining)
+				if err := root.Err(); err != nil {
+					return err
+				}
+				if remaining > 0 {
+					return &kicked{remaining: remaining}
+				}
+				return nil
+			}
 			if stay.Err() != nil {
 				break
 			}
 			if err != nil {
 				return err
 			}
-			if state == "KICKED" {
-				if remaining := duration - time.Since(joinedAt); remaining > 0 {
-					return &kicked{remaining: remaining}
-				}
-				log.Info("KICKED_AT_END")
-				return nil
-			}
 			if state != "CONNECTED" {
 				return fmt.Errorf("interrupted: %s", state)
 			}
+			lastConnectedAt = observedAt
 		}
 	}
 	if err := root.Err(); err != nil {
@@ -209,7 +240,7 @@ joined:
 			return nil
 		}
 		if state == "KICKED" {
-			log.Info("KICKED_AT_END")
+			log.Warn("KICKED", "phase", "leave", "detected_at", time.Now(), "last_seen_connected_at", lastConnectedAt)
 			return nil
 		}
 		done[state] = true
