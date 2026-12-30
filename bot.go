@@ -18,6 +18,11 @@ import (
 //go:embed dom.js
 var script string
 
+const (
+	joinPoll = 250 * time.Millisecond
+	stayPoll = time.Second
+)
+
 type observe func(context.Context, string, map[string]bool) (string, error)
 
 type kicked struct{ remaining time.Duration }
@@ -29,9 +34,11 @@ func runBots(ctx context.Context, joinInterval time.Duration, bin string, media 
 	failures := make([]error, len(sessions))
 	for i, session := range sessions {
 		if i > 0 && joinInterval > 0 {
+			timer := time.NewTimer(joinInterval)
 			select {
-			case <-time.After(joinInterval):
+			case <-timer.C:
 			case <-ctx.Done():
+				timer.Stop()
 			}
 		}
 		if err := ctx.Err(); err != nil {
@@ -77,11 +84,12 @@ func run(ctx context.Context, bin string, media fileMedia, session session, log 
 				return err
 			}
 		}
+		pageScript := "globalThis.__wherebyBotStep = (" + script + ");"
 		if hasMedia {
-			_, err := page.AddScriptToEvaluateOnNewDocument(fileMediaAudio).Do(ctx)
-			return err
+			pageScript += "\n" + fileMediaAudio
 		}
-		return nil
+		_, err := page.AddScriptToEvaluateOnNewDocument(pageScript).Do(ctx)
+		return err
 	})
 	if err := chromedp.Run(tab, block); err != nil {
 		return err
@@ -89,7 +97,7 @@ func run(ctx context.Context, bin string, media fileMedia, session session, log 
 	name, _ := json.Marshal(session.Nickname)
 	observePage := func(ctx context.Context, phase string, done map[string]bool, log *slog.Logger) (string, error) {
 		flags, _ := json.Marshal(done)
-		exp := fmt.Sprintf("(%s)(%s,%q,%s,%t)", script, name, phase, flags, hasMedia)
+		exp := fmt.Sprintf("globalThis.__wherebyBotStep(%s,%q,%s,%t,%t)", name, phase, flags, hasMedia, session.lowData)
 		var result struct {
 			State string `json:"state"`
 			Click *struct {
@@ -105,7 +113,8 @@ func run(ctx context.Context, bin string, media fileMedia, session session, log 
 				return "", fmt.Errorf("%s: %w", result.State, err)
 			}
 		}
-		if result.State == "MIC_ON" || result.State == "CAMERA_ON" {
+		switch result.State {
+		case "MIC_ON", "CAMERA_ON", "LOW_DATA_SETTINGS", "LOW_DATA_ADVANCED", "LOW_DATA_TOGGLE", "LOW_DATA_ENABLED":
 			log.Info(result.State)
 			done[result.State] = true
 			return "CONNECTED", nil
@@ -119,8 +128,10 @@ func run(ctx context.Context, bin string, media fileMedia, session session, log 
 			attemptLog.Info("RECONNECT_ATTEMPT", "remaining", remaining)
 		}
 		connected := false
+		lowDataEnabled := false
 		step := func(ctx context.Context, phase string, done map[string]bool) (string, error) {
 			state, err := observePage(ctx, phase, done, attemptLog)
+			lowDataEnabled = done["LOW_DATA_ENABLED"]
 			if err == nil && phase == "join" && state == "CONNECTED" {
 				connected = true
 				if attempt > 1 {
@@ -133,9 +144,12 @@ func run(ctx context.Context, bin string, media fileMedia, session session, log 
 		attemptLog.Info("PAGE_LOADING")
 		err := chromedp.Run(join, chromedp.Navigate(session.address))
 		if err == nil {
-			err = lifecycle(tab, join, remaining, 250*time.Millisecond, session.KnockInterval, attemptLog, step)
+			err = lifecycle(tab, join, remaining, joinPoll, stayPoll, session.KnockInterval, attemptLog, step)
 		}
 		cancel()
+		if connected && session.lowData && !lowDataEnabled {
+			attemptLog.Warn("LOW_DATA_UNCONFIRMED")
+		}
 		if attempt > 1 && !connected && err != nil {
 			attemptLog.Warn("RECONNECT_FAILED", "error", err)
 		}
@@ -148,7 +162,7 @@ func run(ctx context.Context, bin string, media fileMedia, session session, log 
 	}
 }
 
-func lifecycle(root, join context.Context, duration, poll, knockInterval time.Duration, log *slog.Logger, step observe) error {
+func lifecycle(root, join context.Context, duration, poll, stayPoll, knockInterval time.Duration, log *slog.Logger, step observe) error {
 	done := map[string]bool{}
 	tick := time.NewTicker(poll)
 	defer tick.Stop()
@@ -192,6 +206,7 @@ func lifecycle(root, join context.Context, duration, poll, knockInterval time.Du
 joined:
 	joinedAt := time.Now()
 	lastConnectedAt := joinedAt
+	tick.Reset(stayPoll)
 	stay, end := context.WithTimeout(root, duration)
 	defer end()
 	for stay.Err() == nil {
@@ -230,6 +245,7 @@ joined:
 	}
 	leave, stop := context.WithTimeout(root, 8*time.Second)
 	defer stop()
+	tick.Reset(poll)
 	for {
 		state, err := step(leave, "leave", done)
 		if err != nil {

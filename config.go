@@ -30,7 +30,10 @@ type Config struct {
 		Count        int
 		JoinInterval time.Duration `yaml:"join_interval"`
 	}
-	Browser      struct{ Headless bool }
+	Browser struct {
+		Headless bool
+		LowData  bool `yaml:"low_data"`
+	}
 	Media        struct{ File string }
 	Log          struct{ File string }
 	BotOverrides map[int]botOverride `yaml:"bot_overrides"`
@@ -44,8 +47,11 @@ type botOverride struct {
 	JoinTimeout   *time.Duration `yaml:"join_timeout"`
 	KnockInterval *time.Duration `yaml:"knock_interval"`
 	RejoinOnKick  *bool          `yaml:"rejoin_on_kick"`
-	Browser       struct{ Headless *bool }
-	Media         struct{ File *string }
+	Browser       struct {
+		Headless *bool
+		LowData  *bool `yaml:"low_data"`
+	}
+	Media struct{ File *string }
 }
 
 func loadConfig(path string) (Config, error) {
@@ -86,6 +92,7 @@ type session struct {
 	BotSettings
 	address   string
 	headless  bool
+	lowData   bool
 	mediaFile string
 }
 
@@ -141,6 +148,7 @@ func (c Config) sessions() ([]session, error) {
 			BotSettings: settings,
 			address:     settings.Room + "?" + query,
 			headless:    valueOr(override.Browser.Headless, c.Browser.Headless),
+			lowData:     valueOr(override.Browser.LowData, c.Browser.LowData),
 			mediaFile:   mediaFile,
 		})
 	}

@@ -9,6 +9,7 @@ bot:
   rejoin_on_kick: false
 browser:
   headless: true
+  low_data: false
 media:
   file: ""
 log:

@@ -137,7 +137,7 @@ func TestKickedKeepsRemainingDuration(t *testing.T) {
 	var output bytes.Buffer
 	log := slog.New(slog.NewJSONHandler(&output, nil))
 	started := time.Now()
-	err := lifecycle(ctx, ctx, duration, time.Millisecond, time.Second, log, func(_ context.Context, phase string, _ map[string]bool) (string, error) {
+	err := lifecycle(ctx, ctx, duration, time.Millisecond, time.Millisecond, time.Second, log, func(_ context.Context, phase string, _ map[string]bool) (string, error) {
 		if phase == "join" {
 			return "CONNECTED", nil
 		}
@@ -178,7 +178,7 @@ func TestFlow(t *testing.T) {
 		var start time.Time
 		root := context.Background()
 		join, cancel := context.WithTimeout(root, time.Second)
-		err := lifecycle(root, join, 20*time.Millisecond, 2*time.Millisecond, knockInterval, slog.Default(), func(ctx context.Context, p string, d map[string]bool) (string, error) {
+		err := lifecycle(root, join, 20*time.Millisecond, 2*time.Millisecond, 2*time.Millisecond, knockInterval, slog.Default(), func(ctx context.Context, p string, d map[string]bool) (string, error) {
 			switch p {
 			case "join":
 				s := seq[0]
@@ -220,7 +220,7 @@ func TestFlow(t *testing.T) {
 func TestFailure(t *testing.T) {
 	for _, s := range []string{"DENIED", "WRONG_NAME", "WAITING_APPROVAL", "LOST"} {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
-		err := lifecycle(ctx, ctx, time.Second, time.Millisecond, time.Second, slog.Default(), func(_ context.Context, p string, _ map[string]bool) (string, error) {
+		err := lifecycle(ctx, ctx, time.Second, time.Millisecond, time.Millisecond, time.Second, slog.Default(), func(_ context.Context, p string, _ map[string]bool) (string, error) {
 			if s == "LOST" && p == "join" {
 				return "CONNECTED", nil
 			}
@@ -230,5 +230,29 @@ func TestFailure(t *testing.T) {
 		if err == nil {
 			t.Fatal(s)
 		}
+	}
+}
+
+func TestStayPollUsesSlowerInterval(t *testing.T) {
+	ctx := context.Background()
+	const duration = 120 * time.Millisecond
+	const stayPoll = 30 * time.Millisecond
+	stayCalls := 0
+	err := lifecycle(ctx, ctx, duration, 5*time.Millisecond, stayPoll, time.Second, slog.Default(), func(_ context.Context, phase string, _ map[string]bool) (string, error) {
+		switch phase {
+		case "join":
+			return "CONNECTED", nil
+		case "stay":
+			stayCalls++
+			return "CONNECTED", nil
+		default:
+			return "LEFT", nil
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stayCalls < 2 || stayCalls > 8 {
+		t.Fatalf("expected ~%d stay polls at %s, got %d", duration/stayPoll, stayPoll, stayCalls)
 	}
 }

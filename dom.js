@@ -1,17 +1,18 @@
 // One observation and at most one action. No network or browser storage access.
-(name, phase, done, media) => {
+(name, phase, done, media, lowData) => {
   const state = state => ({state});
   const visible = el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden';
   const enabled = el => visible(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true';
-  const text = document.body?.innerText || '';
-  const label = e => (e.getAttribute('aria-label') || e.innerText || e.value || e.title || '').trim();
-  const buttons = [...document.querySelectorAll('button,[role="button"],input[type="submit"]')]
-    .filter(enabled);
-  const button = re => buttons.find(e => re.test(label(e)));
+  const labels = new Map();
+  const label = e => {
+    if (!labels.has(e)) labels.set(e, (e.getAttribute('aria-label') || e.textContent || e.value || e.title || '').trim());
+    return labels.get(e);
+  };
+  const buttons = [...document.querySelectorAll('button,[role="button"],input[type="submit"]')];
+  const button = re => buttons.find(e => re.test(label(e)) && enabled(e));
   const leave = button(/^leave( room| meeting)?$/i);
-  const people = button(/^people(\s*\d+)?$/i);
-  const tiles = [...document.querySelectorAll('[data-clientid]')].filter(visible);
-  const inside = !!leave && (!!people || tiles.length > 0);
+  const tiles = phase !== 'leave' && leave ? [...document.querySelectorAll('[data-clientid]')] : [];
+  const inside = phase !== 'leave' && !!leave && (!!button(/^people(\s*\d+)?$/i) || tiles.some(visible));
   const click = (button, key) => {
     if (done[key]) return state('WAIT');
     button.scrollIntoView({block: 'nearest', inline: 'nearest'});
@@ -21,9 +22,18 @@
     if (!button.contains(document.elementFromPoint(x, y))) return state('WAIT');
     return {state: key, click: {x, y}};
   };
-  if (/you(?:[’']ve| have)? left the (room|meeting|call)|that.s a wrap/i.test(text)) return state('LEFT');
-  if (/you(?:[’']ve been| have been| were) (removed|kicked)\b/i.test(text)) return state('KICKED');
-  if (/request was denied|denied your request|room is full|room does not exist|not allowed to join/i.test(text)) return state('DENIED');
+  const terminalHint = /left|removed|kicked|denied|full|exist|allowed|wrap/i;
+  const terminalState = text => {
+    if (!text || !terminalHint.test(text)) return;
+    if (/you(?:[’']ve| have)? left the (room|meeting|call)|that.s a wrap/i.test(text)) return 'LEFT';
+    if (/you(?:[’']ve been| have been| were) (removed|kicked)\b/i.test(text)) return 'KICKED';
+    if (/request was denied|denied your request|room is full|room does not exist|not allowed to join/i.test(text)) return 'DENIED';
+  };
+  const body = document.body;
+  const rawText = body?.textContent;
+  const text = phase === 'stay' && inside && rawText && !terminalState(rawText) ? '' : body?.innerText || '';
+  const terminal = terminalState(text);
+  if (terminal) return state(terminal);
   if (phase === 'leave') {
     const confirm = [...document.querySelectorAll('[role="dialog"] button,[role="menu"] button,[role="menuitem"]')]
       .find(e => enabled(e) && /^leave( room| meeting| for me)?$/i.test(label(e)));
@@ -32,8 +42,27 @@
     return state('WAIT');
   }
   if (inside) {
-    const self = tiles.find(e => /\(you\)/i.test(e.innerText));
+    const self = tiles.find(e => /\(you\)/i.test(e.textContent ?? e.innerText) && visible(e) && /\(you\)/i.test(e.innerText));
     if (self && !self.innerText.includes(name)) return state('WRONG_NAME');
+    if (lowData && phase === 'stay' && !done.LOW_DATA_ENABLED) {
+      const option = [...document.querySelectorAll('label')].find(e => visible(e) && /^low data mode\b/i.test(label(e)));
+      const toggle = option?.control || option?.querySelector('input[type="checkbox"],[role="switch"]');
+      const checked = toggle?.checked ?? toggle?.getAttribute('aria-checked');
+      if (checked === true || checked === 'true') {
+        const close = button(/^close( settings)?$/i);
+        if (!close) return state('LOW_DATA_ENABLED');
+        const action = click(close, 'LOW_DATA_ENABLED');
+        return action.click ? action : state('CONNECTED');
+      }
+      const advanced = button(/^advanced$/i);
+      const settings = button(/^settings$/i);
+      const control = option && (checked === false || checked === 'false') ? [option, 'LOW_DATA_TOGGLE'] :
+        advanced ? [advanced, 'LOW_DATA_ADVANCED'] : [settings, 'LOW_DATA_SETTINGS'];
+      if (control[0]) {
+        const action = click(...control);
+        if (action.click) return action;
+      }
+    }
     if (media && phase === 'stay') {
       const microphone = button(/^(unmute( microphone| mic)?|turn (on (the )?(microphone|mic)|(microphone|mic) on)|enable (microphone|mic))(\s*\(.*\))?$/i);
       const camera = button(/^(turn (on (the )?(camera|video)|(camera|video) on)|enable (camera|video)|start (camera|video))(\s*\(.*\))?$/i);
