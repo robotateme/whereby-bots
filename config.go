@@ -34,7 +34,7 @@ type Config struct {
 		Headless bool
 		LowData  bool `yaml:"low_data"`
 	}
-	Media        struct{ File string }
+	Media        mediaConfig
 	Log          struct{ File string }
 	BotOverrides map[int]botOverride `yaml:"bot_overrides"`
 	configDir    string
@@ -51,7 +51,43 @@ type botOverride struct {
 		Headless *bool
 		LowData  *bool `yaml:"low_data"`
 	}
-	Media struct{ File *string }
+	Media mediaOverride
+}
+
+type mediaConfig struct {
+	File  string
+	Video string
+	Audio string
+}
+
+type mediaOverride struct {
+	File  *string
+	Video *string
+	Audio *string
+}
+
+func (media mediaConfig) input() (mediaInput, error) {
+	if media.File != "" {
+		if media.Video != "" || media.Audio != "" {
+			return mediaInput{}, errors.New("media.file cannot be combined with media.video or media.audio")
+		}
+		return mediaInput{video: media.File, audio: media.File}, nil
+	}
+	if (media.Video == "") != (media.Audio == "") {
+		return mediaInput{}, errors.New("separate media requires both media.video and media.audio")
+	}
+	return mediaInput{video: media.Video, audio: media.Audio}, nil
+}
+
+func (c Config) sessionMedia(defaults mediaInput, override mediaOverride) (mediaInput, error) {
+	if override.File != nil {
+		defaults = mediaInput{}
+	}
+	return mediaConfig{
+		File:  c.localPath(valueOr(override.File, "")),
+		Video: c.localPath(valueOr(override.Video, defaults.video)),
+		Audio: c.localPath(valueOr(override.Audio, defaults.audio)),
+	}.input()
 }
 
 func loadConfig(path string) (Config, error) {
@@ -74,6 +110,8 @@ func loadConfig(path string) (Config, error) {
 		return Config{}, err
 	}
 	config.Media.File = config.localPath(config.Media.File)
+	config.Media.Video = config.localPath(config.Media.Video)
+	config.Media.Audio = config.localPath(config.Media.Audio)
 	config.Log.File = config.localPath(config.Log.File)
 	return config, nil
 }
@@ -90,10 +128,10 @@ func (c Config) localPath(path string) string {
 
 type session struct {
 	BotSettings
-	address   string
-	headless  bool
-	lowData   bool
-	mediaFile string
+	address  string
+	headless bool
+	lowData  bool
+	media    mediaInput
 }
 
 func valueOr[T any](override *T, fallback T) T {
@@ -115,6 +153,10 @@ func (c Config) sessions() ([]session, error) {
 		if index < 1 || index > bot.Count {
 			return nil, fmt.Errorf("bot_overrides: bot %d is outside 1..%d", index, bot.Count)
 		}
+	}
+	defaultMedia, err := c.Media.input()
+	if err != nil {
+		return nil, err
 	}
 
 	var sessions []session
@@ -139,9 +181,9 @@ func (c Config) sessions() ([]session, error) {
 		if index > 1 && override.Nickname == nil {
 			settings.Nickname = fmt.Sprintf("%s %d", settings.Nickname, index)
 		}
-		mediaFile := c.Media.File
-		if override.Media.File != nil {
-			mediaFile = c.localPath(*override.Media.File)
+		media, err := c.sessionMedia(defaultMedia, override.Media)
+		if err != nil {
+			return nil, fmt.Errorf("bot %d: %w", index, err)
 		}
 		query := url.Values{"displayName": {settings.Nickname}}.Encode()
 		sessions = append(sessions, session{
@@ -149,7 +191,7 @@ func (c Config) sessions() ([]session, error) {
 			address:     settings.Room + "?" + query,
 			headless:    valueOr(override.Browser.Headless, c.Browser.Headless),
 			lowData:     valueOr(override.Browser.LowData, c.Browser.LowData),
-			mediaFile:   mediaFile,
+			media:       media,
 		})
 	}
 	return sessions, nil

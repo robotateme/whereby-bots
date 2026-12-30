@@ -103,14 +103,15 @@ bot_overrides:
 		t.Fatalf("expected 10 sessions, got %d: %v", len(sessions), err)
 	}
 	for _, session := range sessions[:9] {
-		if session.Room != c.Bot.Room || session.mediaFile != c.Media.File || session.Duration != c.Bot.Duration ||
+		if session.Room != c.Bot.Room || session.media != (mediaInput{video: c.Media.File, audio: c.Media.File}) || session.Duration != c.Bot.Duration ||
 			!session.headless || !session.RejoinOnKick {
 			t.Fatalf("default session: %+v", session)
 		}
 	}
 	special := sessions[9]
+	other := filepath.Join(filepath.Dir(path), "video", "other.mp4")
 	if special.address != "https://whereby.com/another-test-room?displayName=Guest+10" || special.Duration != 10*time.Second ||
-		special.mediaFile != filepath.Join(filepath.Dir(path), "video", "other.mp4") || special.headless || special.RejoinOnKick ||
+		special.media != (mediaInput{video: other, audio: other}) || special.headless || special.RejoinOnKick ||
 		special.JoinTimeout != 60*time.Second || special.KnockInterval != 3*time.Second {
 		t.Fatalf("overridden session: %+v", special)
 	}
@@ -121,13 +122,76 @@ bot_overrides:
 	override.Media.File = &empty
 	c.BotOverrides[10] = override
 	sessions, err = c.sessions()
-	if err != nil || len(sessions) != 10 || sessions[9].mediaFile != "" || sessions[9].Room != c.Bot.Room {
+	if err != nil || len(sessions) != 10 || sessions[9].media != (mediaInput{}) || sessions[9].Room != c.Bot.Room {
 		t.Fatalf("expected media off and inherited room: %v", err)
 	}
 
 	c.BotOverrides[11] = botOverride{}
 	if _, err := c.sessions(); err == nil {
 		t.Fatal("accepted an override outside the bot count")
+	}
+}
+
+func TestSeparateMedia(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	const yaml = `bot:
+  nickname: Guest
+  room: https://whereby.com/test-room
+  count: 4
+  duration: 30s
+  join_timeout: 60s
+media:
+  video: media/animation.gif
+  audio: media/voice.mp3
+bot_overrides:
+  2:
+    media:
+      audio: media/other.mp3
+  3:
+    media:
+      file: media/clip.mp4
+  4:
+    media:
+      file: ""
+`
+	if err := os.WriteFile(path, []byte(yaml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	config, err := loadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessions, err := config.sessions()
+	if err != nil || len(sessions) != 4 {
+		t.Fatalf("expected four sessions, got %d: %v", len(sessions), err)
+	}
+	animation := filepath.Join(dir, "media", "animation.gif")
+	clip := filepath.Join(dir, "media", "clip.mp4")
+	want := []mediaInput{
+		{video: animation, audio: filepath.Join(dir, "media", "voice.mp3")},
+		{video: animation, audio: filepath.Join(dir, "media", "other.mp3")},
+		{video: clip, audio: clip},
+		{},
+	}
+	for i, session := range sessions {
+		if session.media != want[i] {
+			t.Errorf("bot %d media: got %+v, want %+v", i+1, session.media, want[i])
+		}
+	}
+
+	config.Media.File = clip
+	if _, err := config.sessions(); err == nil {
+		t.Fatal("accepted a combined file alongside separate sources")
+	}
+	config.Media = mediaConfig{Video: animation}
+	if _, err := config.sessions(); err == nil {
+		t.Fatal("accepted an incomplete pair of media sources")
+	}
+	config.Media = mediaConfig{File: clip}
+	sessions, err = config.sessions()
+	if err != nil || sessions[1].media != (mediaInput{video: clip, audio: want[1].audio}) {
+		t.Fatalf("expected to inherit the video track from the combined file: %v", err)
 	}
 }
 

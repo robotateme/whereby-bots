@@ -47,7 +47,7 @@ func runBots(ctx context.Context, joinInterval time.Duration, bin string, media 
 		}
 		group.Go(func() {
 			sessionLog := log.With("bot_index", i+1, "bot", session.Nickname, "room", session.Room)
-			if err := run(ctx, bin, media[session.mediaFile], session, sessionLog); err != nil {
+			if err := run(ctx, bin, media.forInput(session.media), session, sessionLog); err != nil {
 				sessionLog.Error("SESSION_FAILED", "error", err)
 				failures[i] = fmt.Errorf("%s: %w", session.Nickname, err)
 			}
