@@ -1,0 +1,13 @@
+bot:
+  room: "https://whereby.com/your-test-room"
+  nickname: "Astra GPT Test"
+  count: 2
+  join_interval: 3s
+  join_timeout: 60s
+  duration: 30s
+  knock_interval: 3s
+  rejoin_on_kick: false
+browser:
+  headless: true
+media:
+  file: ""
