@@ -32,6 +32,7 @@ type Config struct {
 	}
 	Browser      struct{ Headless bool }
 	Media        struct{ File string }
+	Log          struct{ File string }
 	BotOverrides map[int]botOverride `yaml:"bot_overrides"`
 	configDir    string
 }
@@ -66,11 +67,12 @@ func loadConfig(path string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	config.Media.File = config.mediaPath(config.Media.File)
+	config.Media.File = config.localPath(config.Media.File)
+	config.Log.File = config.localPath(config.Log.File)
 	return config, nil
 }
 
-func (c Config) mediaPath(path string) string {
+func (c Config) localPath(path string) string {
 	if path == "" {
 		return ""
 	}
@@ -132,7 +134,7 @@ func (c Config) sessions() ([]session, error) {
 		}
 		mediaFile := c.Media.File
 		if override.Media.File != nil {
-			mediaFile = c.mediaPath(*override.Media.File)
+			mediaFile = c.localPath(*override.Media.File)
 		}
 		query := url.Values{"displayName": {settings.Nickname}}.Encode()
 		sessions = append(sessions, session{

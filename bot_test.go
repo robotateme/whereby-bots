@@ -22,6 +22,8 @@ func TestConfig(t *testing.T) {
   join_timeout: 60s
 media:
   file: "fixtures/example.mp4"
+log:
+  file: "logs/test.log"
 `
 	if err := os.WriteFile(path, []byte(yaml), 0o600); err != nil {
 		t.Fatal(err)
@@ -35,6 +37,9 @@ media:
 	}
 	if want := filepath.Join(filepath.Dir(path), "fixtures", "example.mp4"); c.Media.File != want {
 		t.Fatalf("media path: got %q, want %q", c.Media.File, want)
+	}
+	if want := filepath.Join(filepath.Dir(path), "logs", "test.log"); c.Log.File != want {
+		t.Fatalf("log path: got %q, want %q", c.Log.File, want)
 	}
 	c.Bot.Count = 2
 	sessions, err := c.sessions()

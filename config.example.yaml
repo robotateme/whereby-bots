@@ -11,3 +11,5 @@ browser:
   headless: true
 media:
   file: ""
+log:
+  file: "logs/bot.log"

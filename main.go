@@ -11,18 +11,19 @@ import (
 	"runtime"
 )
 
-func execute() error {
+func launchConfig() (Config, string, error) {
 	exe, err := os.Executable()
 	if err != nil {
-		return err
+		return Config{}, "", err
 	}
 	base := filepath.Dir(exe)
 	path := flag.String("config", filepath.Join(base, "config.yaml"), "YAML path")
 	flag.Parse()
 	config, err := loadConfig(*path)
-	if err != nil {
-		return err
-	}
+	return config, base, err
+}
+
+func execute(config Config, base string, log *slog.Logger) error {
 	sessions, err := config.sessions()
 	if err != nil {
 		return err
@@ -42,13 +43,32 @@ func execute() error {
 		return err
 	}
 	defer media.cleanup()
-	return runBots(ctx, config.Bot.JoinInterval, bin, media, sessions, slog.Default())
+	return runBots(ctx, config.Bot.JoinInterval, bin, media, sessions, log)
+}
+
+func exitCode() int {
+	console := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	config, base, err := launchConfig()
+	if err != nil {
+		console.Error("FAILED", "error", err)
+		return 1
+	}
+	log, file, err := newRunLogger(config.Log.File, os.Stderr)
+	if err != nil {
+		console.Error("FAILED", "error", err)
+		return 1
+	}
+	if file != nil {
+		defer file.Close()
+	}
+	if err := execute(config, base, log); err != nil {
+		log.Error("FAILED", "error", err)
+		return 1
+	}
+	log.Info("FINISHED")
+	return 0
 }
 
 func main() {
-	if err := execute(); err != nil {
-		slog.Error("FAILED", "error", err)
-		os.Exit(1)
-	}
-	slog.Info("FINISHED")
+	os.Exit(exitCode())
 }
