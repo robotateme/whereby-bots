@@ -15,6 +15,13 @@ import (
 
 var roomAddress = regexp.MustCompile(`^https://whereby\.com/[A-Za-z0-9_-]+/?$`)
 
+type runProfile string
+
+const (
+	profileStandard runProfile = "standard"
+	profileLight    runProfile = "light"
+)
+
 type BotSettings struct {
 	Nickname      string
 	Room          string
@@ -25,7 +32,8 @@ type BotSettings struct {
 }
 
 type Config struct {
-	Bot struct {
+	Profile runProfile
+	Bot     struct {
 		BotSettings  `yaml:",inline"`
 		Count        int
 		JoinInterval time.Duration `yaml:"join_interval"`
@@ -142,6 +150,11 @@ func valueOr[T any](override *T, fallback T) T {
 }
 
 func (c Config) sessions() ([]session, error) {
+	switch c.Profile {
+	case "", profileStandard, profileLight:
+	default:
+		return nil, fmt.Errorf("unknown profile %q: expected standard or light", c.Profile)
+	}
 	bot := c.Bot
 	if bot.Count <= 0 {
 		return nil, errors.New("count must be positive")

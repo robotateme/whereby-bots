@@ -8,10 +8,14 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/chromedp/cdproto/browser"
+	"github.com/chromedp/cdproto/cdp"
 	"github.com/chromedp/cdproto/page"
+	"github.com/chromedp/cdproto/runtime"
+	"github.com/chromedp/cdproto/target"
 	"github.com/chromedp/chromedp"
 )
 
@@ -19,9 +23,27 @@ import (
 var script string
 
 const (
-	joinPoll = 250 * time.Millisecond
-	stayPoll = time.Second
+	joinPoll          = 250 * time.Millisecond
+	stayPoll          = time.Second
+	stayWatchdog      = 3 * time.Second
+	domChangedBinding = "__wherebyBotDOMChanged"
 )
+
+const watchRoomDOM = `binding => {
+  if (window !== window.top) return;
+  let scheduled = false;
+  new MutationObserver(() => {
+    if (scheduled) return;
+    scheduled = true;
+    setTimeout(() => {
+      scheduled = false;
+      globalThis[binding]('');
+    }, 750);
+  }).observe(document, {
+    subtree: true, childList: true, characterData: true, attributes: true,
+    attributeFilter: ['aria-label', 'aria-hidden', 'aria-disabled', 'aria-checked', 'disabled', 'hidden', 'class', 'style'],
+  });
+}`
 
 type observe func(context.Context, string, map[string]bool) (string, error)
 
@@ -29,9 +51,19 @@ type kicked struct{ remaining time.Duration }
 
 func (k *kicked) Error() string { return "interrupted: KICKED" }
 
-func runBots(ctx context.Context, joinInterval time.Duration, bin string, media preparedMedia, sessions []session, log *slog.Logger) error {
+func runBots(ctx context.Context, joinInterval time.Duration, bin string, media preparedMedia, sessions []session, profile runProfile, log *slog.Logger) error {
 	var group sync.WaitGroup
 	failures := make([]error, len(sessions))
+	settingsFor := make([]browserSettings, len(sessions))
+	groupSizes := make(map[browserSettings]int)
+	for i, session := range sessions {
+		settings := browserSettings{headless: session.headless, media: media.forInput(session.media)}
+		settingsFor[i] = settings
+		if profile == profileLight {
+			groupSizes[settings]++
+		}
+	}
+	browsers := make(map[browserSettings]*sharedBrowser)
 	for i, session := range sessions {
 		if i > 0 && joinInterval > 0 {
 			timer := time.NewTimer(joinInterval)
@@ -45,9 +77,34 @@ func runBots(ctx context.Context, joinInterval time.Duration, bin string, media 
 			failures[i] = err
 			break
 		}
+		settings := settingsFor[i]
+		var shared *sharedBrowser
+		if groupSizes[settings] > 1 {
+			shared = browsers[settings]
+			if shared == nil {
+				parent, closeBrowser := settings.newBrowser(ctx, bin)
+				shared = &sharedBrowser{
+					parent: parent,
+					start: sync.OnceValue(func() error {
+						return chromedp.Run(parent)
+					}),
+					close: sync.OnceFunc(closeBrowser),
+				}
+				shared.remaining.Store(int64(groupSizes[settings]))
+				defer shared.close()
+				browsers[settings] = shared
+			}
+		}
 		group.Go(func() {
+			if shared != nil {
+				defer func() {
+					if shared.remaining.Add(-1) == 0 {
+						shared.close()
+					}
+				}()
+			}
 			sessionLog := log.With("bot_index", i+1, "bot", session.Nickname, "room", session.Room)
-			if err := run(ctx, bin, media.forInput(session.media), session, sessionLog); err != nil {
+			if err := settings.run(ctx, bin, shared, session, profile, sessionLog); err != nil {
 				sessionLog.Error("SESSION_FAILED", "error", err)
 				failures[i] = fmt.Errorf("%s: %w", session.Nickname, err)
 			}
@@ -57,36 +114,114 @@ func runBots(ctx context.Context, joinInterval time.Duration, bin string, media 
 	return errors.Join(failures...)
 }
 
-func run(ctx context.Context, bin string, media fileMedia, session session, log *slog.Logger) error {
+type browserSettings struct {
+	headless bool
+	media    fileMedia
+}
+
+type sharedBrowser struct {
+	parent    context.Context
+	start     func() error
+	close     func()
+	remaining atomic.Int64
+}
+
+func (shared *sharedBrowser) newTab() (context.Context, cdp.BrowserContextID, context.CancelFunc, error) {
+	if err := shared.start(); err != nil {
+		return nil, "", nil, err
+	}
+	chrome := chromedp.FromContext(shared.parent).Browser
+	executor := cdp.WithExecutor(shared.parent, chrome)
+	id, err := target.CreateBrowserContext().WithDisposeOnDetach(true).Do(executor)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	dispose := func() {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(shared.parent), time.Second)
+		defer cancel()
+		_ = target.DisposeBrowserContext(id).Do(cdp.WithExecutor(cleanup, chrome))
+	}
+	// Each isolated context needs its own first window.
+	tabID, err := target.CreateTarget("about:blank").WithBrowserContextID(id).WithNewWindow(true).Do(executor)
+	if err != nil {
+		dispose()
+		return nil, "", nil, err
+	}
+	tab, closeTab := chromedp.NewContext(shared.parent, chromedp.WithTargetID(tabID))
+	return tab, id, func() {
+		closeTab()
+		dispose()
+	}, nil
+}
+
+func (settings browserSettings) newBrowser(ctx context.Context, bin string) (context.Context, context.CancelFunc) {
 	opts := append([]chromedp.ExecAllocatorOption{}, chromedp.DefaultExecAllocatorOptions[:]...)
-	opts = append(opts, chromedp.ExecPath(bin), chromedp.Flag("headless", session.headless), chromedp.Flag("lang", "en-US"), chromedp.Flag("mute-audio", true), chromedp.Flag("disable-extensions", true))
-	hasMedia := media.dir != ""
-	if hasMedia {
+	opts = append(opts, chromedp.ExecPath(bin), chromedp.Flag("headless", settings.headless), chromedp.Flag("lang", "en-US"), chromedp.Flag("mute-audio", true), chromedp.Flag("disable-extensions", true))
+	if settings.media.video != "" {
 		opts = append(opts, chromedp.Flag("use-fake-device-for-media-stream", true),
-			chromedp.Flag("use-file-for-fake-video-capture", media.video),
-			chromedp.Flag("use-file-for-fake-audio-capture", media.audio))
+			chromedp.Flag("use-file-for-fake-video-capture", settings.media.video),
+			chromedp.Flag("use-file-for-fake-audio-capture", settings.media.audio))
 	}
 	alloc, shutdown := chromedp.NewExecAllocator(ctx, opts...)
-	defer shutdown()
 	tab, closeTab := chromedp.NewContext(alloc)
+	return tab, func() {
+		closeTab()
+		shutdown()
+	}
+}
+
+func (settings browserSettings) run(ctx context.Context, bin string, shared *sharedBrowser, session session, profile runProfile, log *slog.Logger) error {
+	var tab context.Context
+	var contextID cdp.BrowserContextID
+	var closeTab context.CancelFunc
+	if shared == nil {
+		tab, closeTab = settings.newBrowser(ctx, bin)
+	} else {
+		var err error
+		tab, contextID, closeTab, err = shared.newTab()
+		if err != nil {
+			return err
+		}
+	}
 	defer closeTab()
-	if err := chromedp.Run(tab); err != nil {
-		return err
+	hasMedia := settings.media.video != ""
+	var changes chan struct{}
+	if profile == profileLight {
+		changes = make(chan struct{}, 1)
+		chromedp.ListenTarget(tab, func(event any) {
+			if call, ok := event.(*runtime.EventBindingCalled); ok && call.Name == domChangedBinding {
+				select {
+				case changes <- struct{}{}:
+				default:
+				}
+			}
+		})
 	}
 	block := chromedp.ActionFunc(func(ctx context.Context) error {
+		chrome := chromedp.FromContext(ctx)
+		executor := cdp.WithExecutor(ctx, chrome.Browser)
 		for _, permission := range []string{"microphone", "camera"} {
 			descriptor := &browser.PermissionDescriptor{Name: permission}
 			params := browser.SetPermission(descriptor, browser.PermissionSettingDenied)
 			if hasMedia {
 				params = browser.SetPermission(descriptor, browser.PermissionSettingGranted).WithOrigin("https://whereby.com")
 			}
-			if err := params.Do(ctx); err != nil {
+			if contextID != "" {
+				params = params.WithBrowserContextID(contextID)
+			}
+			if err := params.Do(executor); err != nil {
 				return err
 			}
 		}
 		pageScript := "globalThis.__wherebyBotStep = (" + script + ");"
 		if hasMedia {
 			pageScript += "\n" + fileMediaAudio
+		}
+		if changes != nil {
+			if err := runtime.AddBinding(domChangedBinding).Do(ctx); err != nil {
+				return err
+			}
+			pageScript += "\n(" + watchRoomDOM + ")(" + fmt.Sprintf("%q", domChangedBinding) + ");"
 		}
 		_, err := page.AddScriptToEvaluateOnNewDocument(pageScript).Do(ctx)
 		return err
@@ -144,7 +279,7 @@ func run(ctx context.Context, bin string, media fileMedia, session session, log 
 		attemptLog.Info("PAGE_LOADING")
 		err := chromedp.Run(join, chromedp.Navigate(session.address))
 		if err == nil {
-			err = lifecycle(tab, join, remaining, joinPoll, stayPoll, session.KnockInterval, attemptLog, step)
+			err = lifecycle(tab, join, remaining, joinPoll, stayPoll, session.KnockInterval, attemptLog, changes, step)
 		}
 		cancel()
 		if connected && session.lowData && !lowDataEnabled {
@@ -162,7 +297,7 @@ func run(ctx context.Context, bin string, media fileMedia, session session, log 
 	}
 }
 
-func lifecycle(root, join context.Context, duration, poll, stayPoll, knockInterval time.Duration, log *slog.Logger, step observe) error {
+func lifecycle(root, join context.Context, duration, poll, stayPoll, knockInterval time.Duration, log *slog.Logger, changes <-chan struct{}, step observe) error {
 	done := map[string]bool{}
 	tick := time.NewTicker(poll)
 	defer tick.Stop()
@@ -212,32 +347,37 @@ joined:
 	for stay.Err() == nil {
 		select {
 		case <-stay.Done():
+			continue
 		case <-tick.C:
-			state, err := step(stay, "stay", done)
-			observedAt := time.Now()
-			if err == nil && state == "KICKED" {
-				elapsed := observedAt.Sub(joinedAt)
-				remaining := max(0, duration-elapsed)
-				log.Warn("KICKED", "phase", "stay", "detected_at", observedAt,
-					"last_seen_connected_at", lastConnectedAt, "time_in_room", elapsed, "remaining", remaining)
-				if err := root.Err(); err != nil {
-					return err
-				}
-				if remaining > 0 {
-					return &kicked{remaining: remaining}
-				}
-				return nil
-			}
-			if stay.Err() != nil {
-				break
-			}
-			if err != nil {
+		case <-changes:
+		}
+		state, err := step(stay, "stay", done)
+		observedAt := time.Now()
+		if err == nil && state == "KICKED" {
+			elapsed := observedAt.Sub(joinedAt)
+			remaining := max(0, duration-elapsed)
+			log.Warn("KICKED", "phase", "stay", "detected_at", observedAt,
+				"last_seen_connected_at", lastConnectedAt, "time_in_room", elapsed, "remaining", remaining)
+			if err := root.Err(); err != nil {
 				return err
 			}
-			if state != "CONNECTED" {
-				return fmt.Errorf("interrupted: %s", state)
+			if remaining > 0 {
+				return &kicked{remaining: remaining}
 			}
-			lastConnectedAt = observedAt
+			return nil
+		}
+		if stay.Err() != nil {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		if state != "CONNECTED" {
+			return fmt.Errorf("interrupted: %s", state)
+		}
+		lastConnectedAt = observedAt
+		if changes != nil {
+			tick.Reset(stayWatchdog)
 		}
 	}
 	if err := root.Err(); err != nil {

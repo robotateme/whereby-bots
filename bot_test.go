@@ -15,7 +15,8 @@ import (
 
 func TestConfig(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
-	const yaml = `bot:
+	const yaml = `profile: light
+bot:
   nickname: "A & B"
   room: "https://whereby.com/test-room"
   duration: 30s
@@ -35,6 +36,9 @@ log:
 	if c.Bot.Count != 1 || c.Bot.KnockInterval != 3*time.Second || c.Bot.JoinInterval != 0 {
 		t.Fatalf("unexpected defaults: %+v", c.Bot)
 	}
+	if c.Profile != profileLight {
+		t.Fatalf("unexpected profile: %q", c.Profile)
+	}
 	if want := filepath.Join(filepath.Dir(path), "fixtures", "example.mp4"); c.Media.File != want {
 		t.Fatalf("media path: got %q, want %q", c.Media.File, want)
 	}
@@ -50,6 +54,11 @@ log:
 		sessions[1].Nickname != "A & B 2" || !strings.HasSuffix(sessions[1].address, "displayName=A+%26+B+2") {
 		t.Fatal(sessions)
 	}
+	c.Profile = "unknown"
+	if _, err := c.sessions(); err == nil || !strings.Contains(err.Error(), "unknown profile") {
+		t.Fatalf("expected a profile error, got %v", err)
+	}
+	c.Profile = profileStandard
 	c.Bot.JoinInterval = -time.Second
 	if _, err := c.sessions(); err == nil {
 		t.Fatal("accepted negative join_interval")
@@ -201,7 +210,7 @@ func TestKickedKeepsRemainingDuration(t *testing.T) {
 	var output bytes.Buffer
 	log := slog.New(slog.NewJSONHandler(&output, nil))
 	started := time.Now()
-	err := lifecycle(ctx, ctx, duration, time.Millisecond, time.Millisecond, time.Second, log, func(_ context.Context, phase string, _ map[string]bool) (string, error) {
+	err := lifecycle(ctx, ctx, duration, time.Millisecond, time.Millisecond, time.Second, log, nil, func(_ context.Context, phase string, _ map[string]bool) (string, error) {
 		if phase == "join" {
 			return "CONNECTED", nil
 		}
@@ -242,7 +251,7 @@ func TestFlow(t *testing.T) {
 		var start time.Time
 		root := context.Background()
 		join, cancel := context.WithTimeout(root, time.Second)
-		err := lifecycle(root, join, 20*time.Millisecond, 2*time.Millisecond, 2*time.Millisecond, knockInterval, slog.Default(), func(ctx context.Context, p string, d map[string]bool) (string, error) {
+		err := lifecycle(root, join, 20*time.Millisecond, 2*time.Millisecond, 2*time.Millisecond, knockInterval, slog.Default(), nil, func(ctx context.Context, p string, d map[string]bool) (string, error) {
 			switch p {
 			case "join":
 				s := seq[0]
@@ -284,7 +293,7 @@ func TestFlow(t *testing.T) {
 func TestFailure(t *testing.T) {
 	for _, s := range []string{"DENIED", "WRONG_NAME", "WAITING_APPROVAL", "LOST"} {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
-		err := lifecycle(ctx, ctx, time.Second, time.Millisecond, time.Millisecond, time.Second, slog.Default(), func(_ context.Context, p string, _ map[string]bool) (string, error) {
+		err := lifecycle(ctx, ctx, time.Second, time.Millisecond, time.Millisecond, time.Second, slog.Default(), nil, func(_ context.Context, p string, _ map[string]bool) (string, error) {
 			if s == "LOST" && p == "join" {
 				return "CONNECTED", nil
 			}
@@ -302,7 +311,7 @@ func TestStayPollUsesSlowerInterval(t *testing.T) {
 	const duration = 120 * time.Millisecond
 	const stayPoll = 30 * time.Millisecond
 	stayCalls := 0
-	err := lifecycle(ctx, ctx, duration, 5*time.Millisecond, stayPoll, time.Second, slog.Default(), func(_ context.Context, phase string, _ map[string]bool) (string, error) {
+	err := lifecycle(ctx, ctx, duration, 5*time.Millisecond, stayPoll, time.Second, slog.Default(), nil, func(_ context.Context, phase string, _ map[string]bool) (string, error) {
 		switch phase {
 		case "join":
 			return "CONNECTED", nil
@@ -318,5 +327,28 @@ func TestStayPollUsesSlowerInterval(t *testing.T) {
 	}
 	if stayCalls < 2 || stayCalls > 8 {
 		t.Fatalf("expected ~%d stay polls at %s, got %d", duration/stayPoll, stayPoll, stayCalls)
+	}
+}
+
+func TestRoomChangeWakesLightProfile(t *testing.T) {
+	ctx := context.Background()
+	changes := make(chan struct{}, 1)
+	var output bytes.Buffer
+	log := slog.New(slog.NewJSONHandler(&output, nil))
+	err := lifecycle(ctx, ctx, 100*time.Millisecond, time.Millisecond, time.Second, time.Second, log, changes, func(_ context.Context, phase string, _ map[string]bool) (string, error) {
+		switch phase {
+		case "join":
+			changes <- struct{}{}
+			return "CONNECTED", nil
+		case "stay":
+			return "KICKED", nil
+		default:
+			return "LEFT", nil
+		}
+	})
+	var kick *kicked
+	if !errors.As(err, &kick) || kick.remaining <= 0 ||
+		!strings.Contains(output.String(), `"phase":"stay"`) || !strings.Contains(output.String(), `"detected_at"`) {
+		t.Fatalf("expected a kick detected by room change, got %v and log %s", err, output.String())
 	}
 }

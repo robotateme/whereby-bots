@@ -12,7 +12,6 @@ import (
 )
 
 type fileMedia struct {
-	dir   string
 	video string
 	audio string
 }
@@ -34,35 +33,71 @@ func (input mediaInput) absolute() (mediaInput, error) {
 	return mediaInput{video: video, audio: audio}, nil
 }
 
-type preparedMedia map[mediaInput]fileMedia
-
-func prepareSessionMedia(ctx context.Context, sessions []session) (preparedMedia, error) {
-	return prepareSessionMediaWith(ctx, sessions, prepareMedia)
+type preparedMedia struct {
+	dir   string
+	pairs map[mediaInput]fileMedia
 }
 
-func prepareSessionMediaWith(ctx context.Context, sessions []session, prepare func(context.Context, mediaInput) (fileMedia, error)) (preparedMedia, error) {
+type mediaJob struct {
+	input  mediaInput
+	output fileMedia
+}
+
+func prepareSessionMedia(ctx context.Context, sessions []session, profile runProfile) (preparedMedia, error) {
+	return prepareSessionMediaWith(ctx, sessions, func(ctx context.Context, job mediaJob) error {
+		return prepareMedia(ctx, job, profile)
+	})
+}
+
+func prepareSessionMediaWith(ctx context.Context, sessions []session, prepare func(context.Context, mediaJob) error) (preparedMedia, error) {
 	inputs := make([]mediaInput, 0, len(sessions))
-	seen := make(map[mediaInput]bool)
+	seen := make(map[mediaInput]bool, len(sessions))
 	for _, session := range sessions {
 		if session.media == (mediaInput{}) {
 			continue
 		}
 		input, err := session.media.absolute()
 		if err != nil {
-			return nil, err
+			return preparedMedia{}, err
 		}
 		if !seen[input] {
 			seen[input] = true
 			inputs = append(inputs, input)
 		}
 	}
+	if len(inputs) == 0 {
+		return preparedMedia{}, nil
+	}
+	dir, err := os.MkdirTemp("", "whereby-media-")
+	if err != nil {
+		return preparedMedia{}, err
+	}
+	prepared := preparedMedia{dir: dir, pairs: make(map[mediaInput]fileMedia, len(inputs))}
+	videos, audios := make(map[string]string), make(map[string]string)
+	jobs := make([]mediaJob, 0, len(inputs))
+	for _, input := range inputs {
+		var job mediaJob
+		if videos[input.video] == "" {
+			path := filepath.Join(dir, fmt.Sprintf("camera-%d.y4m", len(videos)))
+			videos[input.video] = path
+			job.input.video, job.output.video = input.video, path
+		}
+		if audios[input.audio] == "" {
+			path := filepath.Join(dir, fmt.Sprintf("microphone-%d.wav", len(audios)))
+			audios[input.audio] = path
+			job.input.audio, job.output.audio = input.audio, path
+		}
+		if job.output != (fileMedia{}) {
+			jobs = append(jobs, job)
+		}
+		prepared.pairs[input] = fileMedia{video: videos[input.video], audio: audios[input.audio]}
+	}
 
-	results := make([]fileMedia, len(inputs))
-	errs := make([]error, len(inputs))
+	errs := make([]error, len(jobs))
 	workers := max(2, min(4, runtime.NumCPU()))
 	sem := make(chan struct{}, workers)
 	var group sync.WaitGroup
-	for i, input := range inputs {
+	for i, job := range jobs {
 		select {
 		case sem <- struct{}{}:
 		case <-ctx.Done():
@@ -71,25 +106,17 @@ func prepareSessionMediaWith(ctx context.Context, sessions []session, prepare fu
 		}
 		group.Go(func() {
 			defer func() { <-sem }()
-			results[i], errs[i] = prepare(ctx, input)
+			errs[i] = prepare(ctx, job)
 		})
 	}
 	group.Wait()
 
-	prepared := make(preparedMedia, len(inputs))
-	var firstErr error
-	for i, input := range inputs {
-		if errs[i] != nil {
-			if firstErr == nil {
-				firstErr = fmt.Errorf("media with video %q and audio %q: %w", input.video, input.audio, errs[i])
-			}
-			continue
+	for i, err := range errs {
+		if err != nil {
+			prepared.cleanup()
+			input := jobs[i].input
+			return preparedMedia{}, fmt.Errorf("media with video %q and audio %q: %w", input.video, input.audio, err)
 		}
-		prepared[input] = results[i]
-	}
-	if firstErr != nil {
-		prepared.cleanup()
-		return nil, firstErr
 	}
 	return prepared, nil
 }
@@ -102,60 +129,83 @@ func (prepared preparedMedia) forInput(input mediaInput) fileMedia {
 	if err != nil {
 		return fileMedia{}
 	}
-	return prepared[abs]
+	return prepared.pairs[abs]
 }
 
 func (prepared preparedMedia) cleanup() {
-	for _, media := range prepared {
-		media.cleanup()
+	if prepared.dir != "" {
+		_ = os.RemoveAll(prepared.dir)
 	}
 }
 
-func prepareMedia(ctx context.Context, input mediaInput) (fileMedia, error) {
-	dir, err := os.MkdirTemp("", "whereby-media-")
-	if err != nil {
-		return fileMedia{}, err
-	}
-	media := fileMedia{dir: dir, video: filepath.Join(dir, "camera.y4m"), audio: filepath.Join(dir, "microphone.wav")}
+func prepareMedia(ctx context.Context, job mediaJob, profile runProfile) error {
 	args := []string{"-nostdin", "-hide_banner", "-loglevel", "error"}
-	extension := strings.ToLower(filepath.Ext(input.video))
-	stillImage := false
-	switch extension {
-	case ".gif":
-		args = append(args, "-ignore_loop", "1")
-	case ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff":
-		stillImage = true
-		args = append(args, "-f", "image2", "-pattern_type", "none", "-framerate", "15")
-	}
-	args = append(args, "-i", input.video)
 	audioStream := "0:a:0"
-	if input.audio != input.video {
-		args = append(args, "-i", input.audio)
-		audioStream = "1:a:0"
+	if job.input.video != "" {
+		args = append(args, cameraInputArgs(job.input.video, profile)...)
 	}
-	args = append(args, "-map", "0:V:0", "-an")
-	switch {
-	case stillImage:
-		const stillFilter = "pad=ceil(iw/2)*2:ceil(ih/2)*2," +
-			"scale=w='min(iw,480)':h='min(ih,360)':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos,setsar=1"
-		args = append(args, "-vf", stillFilter, "-frames:v", "1")
-	case extension == ".gif":
-		args = append(args, "-vf", "fps=15,pad=ceil(iw/2)*2:ceil(ih/2)*2")
+	if job.input.audio != "" && job.input.audio != job.input.video {
+		args = append(args, "-i", job.input.audio)
+		if job.input.video != "" {
+			audioStream = "1:a:0"
+		}
 	}
-	args = append(args, "-pix_fmt", "yuv420p", "-f", "yuv4mpegpipe", media.video,
-		"-map", audioStream, "-vn", "-ar", "48000", "-c:a", "pcm_s16le", media.audio)
+	if job.output.video != "" {
+		args = append(args, cameraOutputArgs(job.input.video, job.output.video, profile)...)
+	}
+	if job.output.audio != "" {
+		args = append(args, "-map", audioStream, "-vn", "-ar", "48000", "-c:a", "pcm_s16le", job.output.audio)
+	}
 	command := exec.CommandContext(ctx, "ffmpeg", args...)
 	if output, err := command.CombinedOutput(); err != nil {
-		media.cleanup()
-		return fileMedia{}, fmt.Errorf("prepare media with ffmpeg: %w %s", err, strings.TrimSpace(string(output)))
+		return fmt.Errorf("prepare media with ffmpeg: %w %s", err, strings.TrimSpace(string(output)))
 	}
-	return media, nil
+	return nil
 }
 
-func (media fileMedia) cleanup() {
-	if media.dir != "" {
-		_ = os.RemoveAll(media.dir)
+func isStillImage(extension string) bool {
+	switch extension {
+	case ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff":
+		return true
+	default:
+		return false
 	}
+}
+
+func cameraInputArgs(path string, profile runProfile) []string {
+	extension := strings.ToLower(filepath.Ext(path))
+	switch {
+	case extension == ".gif":
+		return []string{"-ignore_loop", "1", "-i", path}
+	case isStillImage(extension):
+		fps := "15"
+		if profile == profileLight {
+			fps = "12"
+		}
+		return []string{"-f", "image2", "-pattern_type", "none", "-framerate", fps, "-i", path}
+	default:
+		return []string{"-i", path}
+	}
+}
+
+func cameraOutputArgs(source, destination string, profile runProfile) []string {
+	extension := strings.ToLower(filepath.Ext(source))
+	fps, width, height := 15, 480, 360
+	if profile == profileLight {
+		fps, width, height = 12, 320, 240
+	}
+	args := []string{"-map", "0:V:0", "-an"}
+	const pad = "pad=ceil(iw/2)*2:ceil(ih/2)*2"
+	scale := fmt.Sprintf("scale=w='min(iw,%d)':h='min(ih,%d)':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos", width, height)
+	switch {
+	case isStillImage(extension):
+		args = append(args, "-vf", pad+","+scale+",setsar=1", "-frames:v", "1")
+	case profile == profileLight:
+		args = append(args, "-vf", fmt.Sprintf("fps=%d,%s,%s,setsar=1", fps, pad, scale))
+	case extension == ".gif":
+		args = append(args, "-vf", fmt.Sprintf("fps=%d,%s", fps, pad))
+	}
+	return append(args, "-pix_fmt", "yuv420p", "-f", "yuv4mpegpipe", destination)
 }
 
 const fileMediaAudio = `(() => {

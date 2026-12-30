@@ -38,12 +38,12 @@ func execute(config Config, base string, log *slog.Logger) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	media, err := prepareSessionMedia(ctx, sessions)
+	media, err := prepareSessionMedia(ctx, sessions, config.Profile)
 	if err != nil {
 		return err
 	}
 	defer media.cleanup()
-	return runBots(ctx, config.Bot.JoinInterval, bin, media, sessions, log)
+	return runBots(ctx, config.Bot.JoinInterval, bin, media, sessions, config.Profile, log)
 }
 
 func exitCode() int {

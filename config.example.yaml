@@ -1,3 +1,4 @@
+profile: standard
 bot:
   room: "https://whereby.com/your-test-room"
   nickname: "Astra GPT Test"
