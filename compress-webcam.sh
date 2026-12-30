@@ -1,8 +1,8 @@
 #!/bin/sh
 set -eu
 
-if [ "$#" -gt 1 ] || [ -z "${1-video-examples}" ]; then
-    printf 'Использование: %s [каталог с MP4]\n' "$0" >&2
+if [ "$#" -gt 2 ] || [ -z "${1-video-examples}" ]; then
+    printf 'Использование: %s [каталог с MP4] [standard|light]\n' "$0" >&2
     exit 2
 fi
 
@@ -23,10 +23,20 @@ for tool in ffmpeg ffprobe sha256sum; do
     fi
 done
 
-output_directory=$directory/webcam
+case "${2-standard}" in
+    standard)
+        output_directory=$directory/webcam
+        width=480 height=360 fps=15 max_rate=500k buffer=1000k
+        ;;
+    light)
+        output_directory=$directory/webcam/light
+        width=320 height=240 fps=12 max_rate=260k buffer=520k
+        ;;
+    *) printf 'Неизвестный профиль: %s\n' "$2" >&2; exit 2 ;;
+esac
 mkdir -p -- "$output_directory"
-profile=480x360-15fps-v1
-video_filter="fps=15,scale=w='min(iw,480)':h='min(ih,360)':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos"
+profile=${width}x${height}-${fps}fps-v1
+video_filter="fps=$fps,scale=w='min(iw,$width)':h='min(ih,$height)':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos"
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
@@ -58,7 +68,7 @@ compress_video() (
     else
         ffmpeg -hide_banner -loglevel error -nostdin -i "$input" \
             -map 0:V:0 -an -map_metadata -1 -vf "$video_filter" \
-            -c:v libx264 -preset slow -crf 26 -maxrate 500k -bufsize 1000k -pix_fmt yuv420p \
+            -c:v libx264 -preset slow -crf 26 -maxrate "$max_rate" -bufsize "$buffer" -pix_fmt yuv420p \
             "$work/video.mp4" || exit 1
 
         duration=$(ffprobe -v error -select_streams v:0 -show_entries stream=duration \

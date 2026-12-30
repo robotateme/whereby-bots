@@ -4,6 +4,7 @@ GO ?= go
 NODE ?= node
 CONFIG ?= config.yaml
 VIDEO_DIR ?= video-examples
+VIDEO_PROFILE ?= standard
 
 .PHONY: build setup-browser run webcam test vet check fmt
 
@@ -18,8 +19,9 @@ run: build
 	./bot -config "$$BOT_CONFIG"
 
 webcam: export WEBCAM_VIDEO_DIR = $(VIDEO_DIR)
+webcam: export WEBCAM_VIDEO_PROFILE = $(VIDEO_PROFILE)
 webcam:
-	sh compress-webcam.sh "$$WEBCAM_VIDEO_DIR"
+	sh compress-webcam.sh "$$WEBCAM_VIDEO_DIR" "$$WEBCAM_VIDEO_PROFILE"
 
 test:
 	$(GO) test ./...
