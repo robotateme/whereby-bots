@@ -107,7 +107,7 @@ func runBot(ctx context.Context, bin string, settings browserSettings, group *br
 		if err != nil {
 			return err
 		}
-		tab, err = chrome.newTab(ctx)
+		tab, err = chrome.newTab(ctx, log)
 		if err != nil {
 			return err
 		}
