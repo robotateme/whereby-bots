@@ -4,5 +4,9 @@
 /browser/
 /config.yaml
 /config.local.yaml
+/config.watcher.yaml
 /logs/
 /video-examples/
+/ui/.dart_tool/
+/ui/build/
+/ui/linux/flutter/ephemeral/

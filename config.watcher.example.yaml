@@ -1,0 +1,20 @@
+# Скопируйте в config.watcher.yaml и укажите свою комнату и медиа.
+profile: light
+bot:
+  room: "https://whereby.com/your-test-room"
+  nickname: "Astra GPT Test"
+  count: 2
+  join_interval: 3s
+  # Наблюдатель ждёт подключения не дольше этого срока.
+  join_timeout: 12h
+  duration: 30s
+  knock_interval: 5s
+  rejoin_on_kick: false
+  wait_for_room: true
+browser:
+  headless: true
+  low_data: false
+media:
+  file: ""
+log:
+  file: "logs/watcher-run.log"
