@@ -2,8 +2,12 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 type fileMedia struct {
@@ -21,8 +26,9 @@ type fileMedia struct {
 func (media fileMedia) hasVideo() bool { return media.video != "" }
 
 type mediaInput struct {
-	video string
-	audio string
+	video       string
+	audio       string
+	testPattern bool
 }
 
 func (input mediaInput) absolute() (mediaInput, error) {
@@ -34,12 +40,23 @@ func (input mediaInput) absolute() (mediaInput, error) {
 	if err != nil {
 		return mediaInput{}, err
 	}
-	return mediaInput{video: video, audio: audio}, nil
+	return mediaInput{video: video, audio: audio, testPattern: input.testPattern}, nil
+}
+
+const tabClipDuration = 2 * time.Second
+
+type tabMediaPayload struct {
+	Frames []string `json:"frames"`
+	Audio  string   `json:"audio,omitempty"`
+	FPS    int      `json:"fps"`
+	Width  int      `json:"width"`
+	Height int      `json:"height"`
 }
 
 type preparedMedia struct {
 	dir   string
 	pairs map[mediaInput]fileMedia
+	clips map[mediaInput]string
 }
 
 type mediaJob struct {
@@ -47,27 +64,125 @@ type mediaJob struct {
 	output fileMedia
 }
 
+func addTestCameraFallback(sessions []session) ([]session, string, error) {
+	missing := false
+	for _, session := range sessions {
+		if session.media == (mediaInput{}) {
+			missing = true
+			break
+		}
+	}
+	if !missing {
+		return sessions, "", nil
+	}
+
+	dir, err := os.MkdirTemp("", "whereby-test-camera-")
+	if err != nil {
+		return nil, "", err
+	}
+	video := filepath.Join(dir, "green.y4m")
+	audio := filepath.Join(dir, "silence.wav")
+	if err := writeGreenTestVideo(video); err != nil {
+		return nil, dir, err
+	}
+	if err := writeTestNoiseAudio(audio); err != nil {
+		return nil, dir, err
+	}
+
+	result := append([]session(nil), sessions...)
+	for i := range result {
+		if result[i].media == (mediaInput{}) {
+			result[i].media = mediaInput{video: video, audio: audio, testPattern: true}
+		}
+	}
+	return result, dir, nil
+}
+
+func writeGreenTestVideo(path string) error {
+	const width, height, frames = 160, 120, 2
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	if _, err := fmt.Fprintf(file, "YUV4MPEG2 W%d H%d F1:1 Ip A1:1 C420jpeg\n", width, height); err != nil {
+		return err
+	}
+	y := make([]byte, width*height)
+	u := make([]byte, width*height/4)
+	v := make([]byte, width*height/4)
+	for i := range y {
+		y[i] = 150
+	}
+	for i := range u {
+		u[i], v[i] = 44, 21
+	}
+	for range frames {
+		if _, err := file.Write([]byte("FRAME\n")); err != nil {
+			return err
+		}
+		if _, err := file.Write(y); err != nil {
+			return err
+		}
+		if _, err := file.Write(u); err != nil {
+			return err
+		}
+		if _, err := file.Write(v); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func writeTestNoiseAudio(path string) error {
+	const sampleRate, seconds = 24000, 1
+	dataSize := sampleRate * seconds * 2
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	header := make([]byte, 44)
+	copy(header[0:4], "RIFF")
+	binary.LittleEndian.PutUint32(header[4:8], uint32(36+dataSize))
+	copy(header[8:12], "WAVE")
+	copy(header[12:16], "fmt ")
+	binary.LittleEndian.PutUint32(header[16:20], 16)
+	binary.LittleEndian.PutUint16(header[20:22], 1)
+	binary.LittleEndian.PutUint16(header[22:24], 1)
+	binary.LittleEndian.PutUint32(header[24:28], sampleRate)
+	binary.LittleEndian.PutUint32(header[28:32], sampleRate*2)
+	binary.LittleEndian.PutUint16(header[32:34], 2)
+	binary.LittleEndian.PutUint16(header[34:36], 16)
+	copy(header[36:40], "data")
+	binary.LittleEndian.PutUint32(header[40:44], uint32(dataSize))
+	if _, err := file.Write(header); err != nil {
+		return err
+	}
+	noise := make([]byte, dataSize)
+	random := rand.New(rand.NewSource(1))
+	const amplitude = 19000
+	for offset := 0; offset < len(noise); offset += 2 {
+		sample := int16((random.Float64()*2 - 1) * amplitude)
+		binary.LittleEndian.PutUint16(noise[offset:offset+2], uint16(sample))
+	}
+	_, err = file.Write(noise)
+	return err
+}
+
 func prepareSessionMedia(ctx context.Context, sessions []session, profile runProfile) (preparedMedia, error) {
-	return prepareSessionMediaWith(ctx, sessions, func(ctx context.Context, job mediaJob) error {
+	return prepareSessionMediaWith(ctx, sessions, profile, func(ctx context.Context, job mediaJob) error {
+		if profile == profileLight {
+			return prepareTabFrames(ctx, job, profile)
+		}
 		return prepareMedia(ctx, job, profile)
 	})
 }
 
-func prepareSessionMediaWith(ctx context.Context, sessions []session, prepare func(context.Context, mediaJob) error) (preparedMedia, error) {
-	inputs := make([]mediaInput, 0, len(sessions))
-	seen := make(map[mediaInput]bool, len(sessions))
-	for _, session := range sessions {
-		if session.media == (mediaInput{}) {
-			continue
-		}
-		input, err := session.media.absolute()
-		if err != nil {
-			return preparedMedia{}, err
-		}
-		if !seen[input] {
-			seen[input] = true
-			inputs = append(inputs, input)
-		}
+func prepareSessionMediaWith(ctx context.Context, sessions []session, profile runProfile, prepare func(context.Context, mediaJob) error) (preparedMedia, error) {
+	inputs, err := uniqueInputs(sessions)
+	if err != nil {
+		return preparedMedia{}, err
 	}
 	if len(inputs) == 0 {
 		return preparedMedia{}, nil
@@ -76,12 +191,51 @@ func prepareSessionMediaWith(ctx context.Context, sessions []session, prepare fu
 	if err != nil {
 		return preparedMedia{}, err
 	}
-	prepared := preparedMedia{dir: dir, pairs: make(map[mediaInput]fileMedia, len(inputs))}
+	prepared := preparedMedia{dir: dir}
+	if profile == profileLight {
+		prepared.clips = make(map[mediaInput]string, len(inputs))
+		jobs := prepared.planClips(inputs)
+		if err := prepareJobs(ctx, jobs, prepare); err != nil {
+			return preparedMedia{}, errors.Join(err, prepared.cleanup())
+		}
+		for _, job := range jobs {
+			payload, err := tabMediaPayloadFromFiles(job.output, cameraFormatForInput(profile, job.input))
+			if err != nil {
+				return preparedMedia{}, errors.Join(fmt.Errorf("read light clip: %w", err), prepared.cleanup())
+			}
+			encoded, err := json.Marshal(payload)
+			if err != nil {
+				return preparedMedia{}, errors.Join(err, prepared.cleanup())
+			}
+			prepared.clips[job.input] = string(encoded)
+		}
+		return prepared, nil
+	}
+	prepared.pairs = make(map[mediaInput]fileMedia, len(inputs))
 	jobs := prepared.plan(inputs)
 	if err := prepareJobs(ctx, jobs, prepare); err != nil {
 		return preparedMedia{}, errors.Join(err, prepared.cleanup())
 	}
 	return prepared, nil
+}
+
+func uniqueInputs(sessions []session) ([]mediaInput, error) {
+	inputs := make([]mediaInput, 0, len(sessions))
+	seen := make(map[mediaInput]bool, len(sessions))
+	for _, session := range sessions {
+		if session.media == (mediaInput{}) {
+			continue
+		}
+		input, err := session.media.absolute()
+		if err != nil {
+			return nil, err
+		}
+		if !seen[input] {
+			seen[input] = true
+			inputs = append(inputs, input)
+		}
+	}
+	return inputs, nil
 }
 
 func (prepared preparedMedia) plan(inputs []mediaInput) []mediaJob {
@@ -105,6 +259,27 @@ func (prepared preparedMedia) plan(inputs []mediaInput) []mediaJob {
 		prepared.pairs[input] = fileMedia{video: videos[input.video], audio: audios[input.audio]}
 	}
 	return jobs
+}
+
+func (prepared preparedMedia) planClips(inputs []mediaInput) []mediaJob {
+	jobs := make([]mediaJob, 0, len(inputs))
+	for _, input := range inputs {
+		frames := filepath.Join(prepared.dir, fmt.Sprintf("clip-%d-frames", len(jobs)))
+		audio := filepath.Join(prepared.dir, fmt.Sprintf("clip-%d.mp3", len(jobs)))
+		jobs = append(jobs, mediaJob{input: input, output: fileMedia{video: frames, audio: audio}})
+	}
+	return jobs
+}
+
+func (prepared preparedMedia) clipFor(input mediaInput) string {
+	if input == (mediaInput{}) || prepared.clips == nil {
+		return ""
+	}
+	abs, err := input.absolute()
+	if err != nil {
+		return ""
+	}
+	return prepared.clips[abs]
 }
 
 func prepareJobs(ctx context.Context, jobs []mediaJob, prepare func(context.Context, mediaJob) error) error {
@@ -181,6 +356,80 @@ func prepareMedia(ctx context.Context, job mediaJob, profile runProfile) error {
 	return nil
 }
 
+func loopInputArgs(path string, fps int) []string {
+	extension := strings.ToLower(filepath.Ext(path))
+	switch {
+	case isStillImage(extension):
+		return []string{"-f", "image2", "-pattern_type", "none", "-loop", "1", "-framerate", strconv.Itoa(fps), "-i", path}
+	case extension == ".gif":
+		return []string{"-stream_loop", "-1", "-ignore_loop", "1", "-i", path}
+	default:
+		return []string{"-stream_loop", "-1", "-i", path}
+	}
+}
+
+func prepareTabFrames(ctx context.Context, job mediaJob, profile runProfile) error {
+	format := cameraFormatForInput(profile, job.input)
+	count := int(tabClipDuration.Seconds() * float64(format.fps))
+	if err := os.MkdirAll(job.output.video, 0o700); err != nil {
+		return fmt.Errorf("create light frames directory: %w", err)
+	}
+	args := []string{"-nostdin", "-hide_banner", "-loglevel", "error", "-y"}
+	args = append(args, loopInputArgs(job.input.video, format.fps)...)
+	var audioStream string
+	switch {
+	case job.input.audio == "":
+		args = append(args, "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono")
+		audioStream = "1:a:0"
+	case job.input.audio == job.input.video:
+		audioStream = "0:a:0"
+	default:
+		args = append(args, "-stream_loop", "-1", "-i", job.input.audio)
+		audioStream = "1:a:0"
+	}
+	scale := fmt.Sprintf("scale=w='min(iw,%d)':h='min(ih,%d)':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos", format.width, format.height)
+	const pad = "pad=ceil(iw/2)*2:ceil(ih/2)*2"
+	args = append(args,
+		"-map", "0:V:0",
+		"-vf", fmt.Sprintf("fps=%d,%s,%s,setsar=1", format.fps, scale, pad),
+		"-frames:v", strconv.Itoa(count), "-q:v", "5",
+		filepath.Join(job.output.video, "frame-%03d.jpg"),
+		"-map", audioStream, "-t", strconv.Itoa(int(tabClipDuration/time.Second)),
+		"-vn", "-ar", "24000", "-ac", "1",
+		"-c:a", "libmp3lame", "-b:a", "32k", job.output.audio)
+	if output, err := exec.CommandContext(ctx, "ffmpeg", args...).CombinedOutput(); err != nil {
+		return fmt.Errorf("prepare light frames with ffmpeg: %w %s", err, strings.TrimSpace(string(output)))
+	}
+	return nil
+}
+
+func tabMediaPayloadFromFiles(files fileMedia, format cameraFormat) (tabMediaPayload, error) {
+	entries, err := os.ReadDir(files.video)
+	if err != nil {
+		return tabMediaPayload{}, err
+	}
+	payload := tabMediaPayload{FPS: format.fps, Width: format.width, Height: format.height}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".jpg") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(files.video, entry.Name()))
+		if err != nil {
+			return tabMediaPayload{}, err
+		}
+		payload.Frames = append(payload.Frames, base64.StdEncoding.EncodeToString(data))
+	}
+	if len(payload.Frames) == 0 {
+		return tabMediaPayload{}, fmt.Errorf("no video frames in %q", files.video)
+	}
+	data, err := os.ReadFile(files.audio)
+	if err != nil {
+		return tabMediaPayload{}, err
+	}
+	payload.Audio = base64.StdEncoding.EncodeToString(data)
+	return payload, nil
+}
+
 func isStillImage(extension string) bool {
 	switch extension {
 	case ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff":
@@ -197,6 +446,13 @@ func cameraFormatFor(profile runProfile) cameraFormat {
 		return cameraFormat{width: 320, height: 240, fps: 12}
 	}
 	return cameraFormat{width: 480, height: 360, fps: 15}
+}
+
+func cameraFormatForInput(profile runProfile, input mediaInput) cameraFormat {
+	if input.testPattern {
+		return cameraFormat{width: 160, height: 120, fps: 1}
+	}
+	return cameraFormatFor(profile)
 }
 
 func cameraInputArgs(path string, profile runProfile) []string {

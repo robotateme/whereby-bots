@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"image"
 	"image/png"
@@ -37,40 +39,36 @@ func TestPrepareStillImageWithAudio(t *testing.T) {
 		t.Fatalf("generate WAV: %v %s", err, output)
 	}
 
-	for _, test := range []struct {
-		profile runProfile
-		header  string
-		width   int
-		height  int
-	}{
-		{profileStandard, " W480 H360 F15:1 ", 480, 360},
-		{profileLight, " W320 H240 F12:1 ", 320, 240},
-	} {
-		t.Run(string(test.profile), func(t *testing.T) {
-			prepared, err := prepareSessionMedia(ctx, []session{{media: mediaInput{video: picture, audio: audio}}}, test.profile)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer prepared.cleanup()
-			media := prepared.forInput(mediaInput{video: picture, audio: audio})
-			data, err := os.ReadFile(media.video)
-			if err != nil {
-				t.Fatal(err)
-			}
-			header, frame, ok := bytes.Cut(data, []byte("\n"))
-			if !ok || !bytes.Contains(header, []byte(test.header)) ||
-				!bytes.HasPrefix(frame, []byte("FRAME\n")) || len(frame) != len("FRAME\n")+test.width*test.height*3/2 {
-				t.Fatalf("expected one camera frame, got header %q and %d frame bytes", header, len(frame))
-			}
-			info, err := os.Stat(media.audio)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if info.Size() < 120000 {
-				t.Fatalf("audio was truncated to %d bytes", info.Size())
-			}
-		})
+	input := mediaInput{video: picture, audio: audio}
+	prepared, err := prepareSessionMedia(ctx, []session{{media: input}}, profileStandard)
+	if err != nil {
+		t.Fatal(err)
 	}
+	defer prepared.cleanup()
+	media := prepared.forInput(input)
+	data, err := os.ReadFile(media.video)
+	if err != nil {
+		t.Fatal(err)
+	}
+	header, frame, ok := bytes.Cut(data, []byte("\n"))
+	if !ok || !bytes.Contains(header, []byte(" W480 H360 F15:1 ")) ||
+		!bytes.HasPrefix(frame, []byte("FRAME\n")) || len(frame) != len("FRAME\n")+480*360*3/2 {
+		t.Fatalf("expected one camera frame, got header %q and %d frame bytes", header, len(frame))
+	}
+	info, err := os.Stat(media.audio)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() < 120000 {
+		t.Fatalf("audio was truncated to %d bytes", info.Size())
+	}
+
+	light, err := prepareSessionMedia(ctx, []session{{media: input}}, profileLight)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer light.cleanup()
+	assertTabMedia(t, light.clipFor(input))
 }
 
 func TestPrepareLightVideoWithSharedTracks(t *testing.T) {
@@ -88,24 +86,24 @@ func TestPrepareLightVideoWithSharedTracks(t *testing.T) {
 		t.Fatalf("generate MP4: %v %s", err, output)
 	}
 	second := filepath.Join(dir, "second.mp4")
-	data, err := os.ReadFile(clip)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(second, data, 0o600); err != nil {
-		t.Fatal(err)
+	command = exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-loglevel", "error",
+		"-f", "lavfi", "-i", "smptebars=s=640x480:r=24", "-f", "lavfi", "-i", "sine=f=660:r=48000",
+		"-t", "1", "-c:v", "mpeg4", "-c:a", "aac", second)
+	if output, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("generate second MP4: %v %s", err, output)
 	}
 
 	original := mediaInput{video: clip, audio: clip}
 	differentAudio := mediaInput{video: clip, audio: second}
 	differentVideo := mediaInput{video: second, audio: clip}
-	prepared, err := prepareSessionMedia(ctx, []session{{media: original}, {media: differentAudio}, {media: differentVideo}}, profileLight)
+	sessions := []session{{media: original}, {media: original}, {media: differentAudio}, {media: differentVideo}}
+	standard, err := prepareSessionMedia(ctx, sessions, profileStandard)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer prepared.cleanup()
-	both := prepared.forInput(original)
-	otherAudio, otherVideo := prepared.forInput(differentAudio), prepared.forInput(differentVideo)
+	defer standard.cleanup()
+	both := standard.forInput(original)
+	otherAudio, otherVideo := standard.forInput(differentAudio), standard.forInput(differentVideo)
 	if both.video != otherAudio.video || both.audio != otherVideo.audio {
 		t.Fatal("expected prepared tracks to be reused")
 	}
@@ -115,9 +113,9 @@ func TestPrepareLightVideoWithSharedTracks(t *testing.T) {
 			t.Fatal(err)
 		}
 		header, frames, ok := bytes.Cut(data, []byte("\n"))
-		if !ok || !bytes.Contains(header, []byte(" W320 H240 F12:1 ")) ||
-			len(frames) != 12*(len("FRAME\n")+320*240*3/2) {
-			t.Fatalf("expected 12 frames at 320x240, got header %q and %d frame bytes", header, len(frames))
+		if !ok || !bytes.Contains(header, []byte(" W640 H480 F24:1 ")) ||
+			len(frames) != 24*(len("FRAME\n")+640*480*3/2) {
+			t.Fatalf("expected 24 frames at 640x480, got header %q and %d frame bytes", header, len(frames))
 		}
 	}
 	for _, path := range []string{both.audio, otherAudio.audio} {
@@ -128,6 +126,40 @@ func TestPrepareLightVideoWithSharedTracks(t *testing.T) {
 		if !bytes.HasPrefix(data, []byte("RIFF")) || len(data) < 96000 {
 			t.Fatalf("expected about one second of WAV audio, got %d bytes", len(data))
 		}
+	}
+
+	light, err := prepareSessionMedia(ctx, sessions, profileLight)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer light.cleanup()
+	if light.clipFor(original) == "" || light.clipFor(original) == light.clipFor(differentVideo) ||
+		light.clipFor(differentAudio) == light.clipFor(differentVideo) {
+		t.Fatal("expected distinct light payloads for distinct video sources")
+	}
+	assertTabMedia(t, light.clipFor(original))
+	assertTabMedia(t, light.clipFor(differentVideo))
+}
+
+func assertTabMedia(t *testing.T, payload string) {
+	t.Helper()
+	var media tabMediaPayload
+	if err := json.Unmarshal([]byte(payload), &media); err != nil {
+		t.Fatalf("invalid light media payload: %v", err)
+	}
+	if len(media.Frames) != 24 || media.FPS != 12 || media.Width != 320 || media.Height != 240 {
+		t.Fatalf("expected 24 frames at 320x240@12, got %d frames %dx%d@%d",
+			len(media.Frames), media.Width, media.Height, media.FPS)
+	}
+	for _, frame := range media.Frames {
+		data, err := base64.StdEncoding.DecodeString(frame)
+		if err != nil || !bytes.HasPrefix(data, []byte{0xff, 0xd8, 0xff}) {
+			t.Fatalf("expected JPEG frames, got decode error %v", err)
+		}
+	}
+	if data, err := base64.StdEncoding.DecodeString(media.Audio); err != nil ||
+		!(bytes.HasPrefix(data, []byte("ID3")) || bytes.HasPrefix(data, []byte{0xff, 0xfb}) || bytes.HasPrefix(data, []byte{0xff, 0xf3})) {
+		t.Fatalf("expected MP3 audio, got decode error %v", err)
 	}
 }
 
@@ -146,7 +178,7 @@ func TestPrepareSessionMediaDedupAndNormalization(t *testing.T) {
 	}
 
 	jobs := make(chan mediaJob, len(sessions))
-	prepared, err := prepareSessionMediaWith(context.Background(), sessions, func(_ context.Context, job mediaJob) error {
+	prepared, err := prepareSessionMediaWith(context.Background(), sessions, profileStandard, func(_ context.Context, job mediaJob) error {
 		jobs <- job
 		return nil
 	})
@@ -176,7 +208,7 @@ func TestPrepareSessionMediaRunsInParallel(t *testing.T) {
 		{media: mediaInput{video: "animation.gif", audio: "b.mp3"}},
 	}
 	var active, maxActive atomic.Int32
-	prepared, err := prepareSessionMediaWith(context.Background(), sessions, func(_ context.Context, _ mediaJob) error {
+	prepared, err := prepareSessionMediaWith(context.Background(), sessions, profileStandard, func(_ context.Context, _ mediaJob) error {
 		current := active.Add(1)
 		for {
 			previous := maxActive.Load()
@@ -203,7 +235,7 @@ func TestPrepareSessionMediaFailureCleansUp(t *testing.T) {
 		{media: mediaInput{video: "ok.gif", audio: "bad.mp3"}},
 	}
 	var kept string
-	prepared, err := prepareSessionMediaWith(context.Background(), sessions, func(_ context.Context, job mediaJob) error {
+	prepared, err := prepareSessionMediaWith(context.Background(), sessions, profileStandard, func(_ context.Context, job mediaJob) error {
 		if filepath.Base(job.input.audio) == "bad.mp3" {
 			return errors.New("broken source")
 		}

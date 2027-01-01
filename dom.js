@@ -19,12 +19,13 @@
     const rect = button.getBoundingClientRect();
     const x = (Math.max(0, rect.left) + Math.min(innerWidth, rect.right)) / 2;
     const y = (Math.max(0, rect.top) + Math.min(innerHeight, rect.bottom)) / 2;
-    if (!button.contains(document.elementFromPoint(x, y))) return state('WAIT');
+    if (!button.contains(document.elementFromPoint(x, y))) return {...state('WAIT'), blocked: label(button).slice(0, 60)};
     return {state: key, click: {x, y}};
   };
-  const terminalHint = /left|removed|kicked|denied|full|exist|allowed|wrap/i;
+  const terminalHint = /left|removed|kicked|denied|full|exist|allowed|wrap|rate limit|throttle/i;
   const terminalState = text => {
     if (!text || !terminalHint.test(text)) return;
+    if (/rate limit active for throttle key/i.test(text)) return 'RATE_LIMITED';
     if (/you(?:[’']ve| have)? left the (room|meeting|call)|that.s a wrap/i.test(text)) return 'LEFT';
     if (/you(?:[’']ve been| have been| were) (removed|kicked)\b/i.test(text)) return 'KICKED';
     if (/request was denied|denied your request|room is full|room does not exist|not allowed to join/i.test(text)) return 'DENIED';
@@ -76,9 +77,15 @@
   }
   if (phase === 'stay') return state('LOST');
   const knock = button(/^knock( to enter| again)?$/i);
+  const knockInfo = () => {
+    const matches = buttons.filter(e => /knock/i.test(label(e)));
+    const reason = matches.some(enabled) ? 'ready' :
+      matches.length ? (matches.some(visible) ? 'disabled' : 'hidden') : 'absent';
+    return {reason, labels: matches.slice(0, 3).map(e => label(e).slice(0, 60))};
+  };
   if (/please wait to be let in|host has been notified/i.test(text)) {
     if (knock && !done.KNOCK) return click(knock, 'KNOCK');
-    return state('WAITING_APPROVAL');
+    return done.KNOCK ? state('WAITING_APPROVAL') : {...state('WAITING_APPROVAL'), knock: knockInfo()};
   }
   const input = [...document.querySelectorAll('input')].find(e =>
     visible(e) && ['text',''].includes(e.type) && !e.disabled &&

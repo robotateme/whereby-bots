@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -23,6 +24,8 @@ type observe func(context.Context, string, map[string]bool) (string, error)
 type kicked struct{ remaining time.Duration }
 
 func (k *kicked) Error() string { return "interrupted: KICKED" }
+
+var errRoomRateLimited = errors.New("Whereby rate limited room access")
 
 func lifecycle(root, join context.Context, duration, poll, stayPoll, knockInterval time.Duration, log *slog.Logger, changes <-chan struct{}, step observe) error {
 	done := map[string]bool{}
@@ -64,6 +67,9 @@ func joinRoom(ctx context.Context, poll, knockInterval time.Duration, log *slog.
 		switch state {
 		case "CONNECTED":
 			return nil
+		case "RATE_LIMITED":
+			log.Error("RATE_LIMITED", "message", errRoomRateLimited)
+			return fmt.Errorf("join: %w", errRoomRateLimited)
 		case "DENIED", "LEFT", "WRONG_NAME":
 			return fmt.Errorf("join: %s", state)
 		case "KNOCK":

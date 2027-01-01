@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -40,6 +41,23 @@ func execute(ctx context.Context, config Config, base string, log *slog.Logger) 
 	bin := filepath.Join(base, "browser", chrome)
 	if _, err = os.Stat(bin); err != nil {
 		return fmt.Errorf("run setup-browser first: %w", err)
+	}
+	if config.Bot.WaitForRoom {
+		if err := waitForRoom(ctx, bin, sessions[0], log); err != nil {
+			return err
+		}
+	}
+	sessions, testMediaDir, err := addTestCameraFallback(sessions)
+	if err != nil {
+		if testMediaDir != "" {
+			err = errors.Join(err, os.RemoveAll(testMediaDir))
+		}
+		return fmt.Errorf("prepare green test camera: %w", err)
+	}
+	if testMediaDir != "" {
+		defer func() {
+			logCleanup(log, "TEST_CAMERA_CLEANUP_FAILED", os.RemoveAll(testMediaDir))
+		}()
 	}
 	media, err := prepareSessionMedia(ctx, sessions, config.Profile)
 	if err != nil {

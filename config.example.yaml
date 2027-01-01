@@ -8,6 +8,7 @@ bot:
   duration: 30s
   knock_interval: 3s
   rejoin_on_kick: false
+  wait_for_room: false
 browser:
   headless: true
   low_data: false

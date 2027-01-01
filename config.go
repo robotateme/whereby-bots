@@ -37,6 +37,7 @@ type Config struct {
 		BotSettings  `yaml:",inline"`
 		Count        int
 		JoinInterval time.Duration `yaml:"join_interval"`
+		WaitForRoom  bool          `yaml:"wait_for_room"`
 	}
 	Browser struct {
 		Headless bool
