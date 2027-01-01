@@ -14,5 +14,6 @@ browser:
   low_data: false
 media:
   file: ""
+  test_noise: false
 log:
   file: "logs/bot.log"

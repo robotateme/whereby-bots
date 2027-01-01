@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand"
 	"os"
 	"os/exec"
@@ -45,6 +46,13 @@ func (input mediaInput) absolute() (mediaInput, error) {
 
 const tabClipDuration = 2 * time.Second
 
+const (
+	maxMediaSourceBytes     int64 = 2 << 30
+	maxMediaSourceDuration        = 4 * time.Hour
+	maxPreparedVideoBytes   int64 = 16 << 30
+	mediaPreparationTimeout       = 30 * time.Minute
+)
+
 type tabMediaPayload struct {
 	Frames []string `json:"frames"`
 	Audio  string   `json:"audio,omitempty"`
@@ -64,7 +72,7 @@ type mediaJob struct {
 	output fileMedia
 }
 
-func addTestCameraFallback(sessions []session) ([]session, string, error) {
+func addTestCameraFallback(sessions []session, testNoise bool) ([]session, string, error) {
 	missing := false
 	for _, session := range sessions {
 		if session.media == (mediaInput{}) {
@@ -81,11 +89,11 @@ func addTestCameraFallback(sessions []session) ([]session, string, error) {
 		return nil, "", err
 	}
 	video := filepath.Join(dir, "green.y4m")
-	audio := filepath.Join(dir, "silence.wav")
+	audio := filepath.Join(dir, "test-microphone.wav")
 	if err := writeGreenTestVideo(video); err != nil {
 		return nil, dir, err
 	}
-	if err := writeTestNoiseAudio(audio); err != nil {
+	if err := writeTestAudio(audio, testNoise); err != nil {
 		return nil, dir, err
 	}
 
@@ -134,7 +142,7 @@ func writeGreenTestVideo(path string) error {
 	return nil
 }
 
-func writeTestNoiseAudio(path string) error {
+func writeTestAudio(path string, noiseEnabled bool) error {
 	const sampleRate, seconds = 24000, 1
 	dataSize := sampleRate * seconds * 2
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
@@ -161,22 +169,126 @@ func writeTestNoiseAudio(path string) error {
 	}
 	noise := make([]byte, dataSize)
 	random := rand.New(rand.NewSource(1))
-	const amplitude = 19000
-	for offset := 0; offset < len(noise); offset += 2 {
-		sample := int16((random.Float64()*2 - 1) * amplitude)
-		binary.LittleEndian.PutUint16(noise[offset:offset+2], uint16(sample))
+	if noiseEnabled {
+		const amplitude = 19000
+		for offset := 0; offset < len(noise); offset += 2 {
+			sample := int16((random.Float64()*2 - 1) * amplitude)
+			binary.LittleEndian.PutUint16(noise[offset:offset+2], uint16(sample))
+		}
 	}
 	_, err = file.Write(noise)
 	return err
 }
 
 func prepareSessionMedia(ctx context.Context, sessions []session, profile runProfile) (preparedMedia, error) {
-	return prepareSessionMediaWith(ctx, sessions, profile, func(ctx context.Context, job mediaJob) error {
+	prepareCtx, cancel := context.WithTimeout(ctx, mediaPreparationTimeout)
+	defer cancel()
+	inputs, err := uniqueInputs(sessions)
+	if err != nil {
+		return preparedMedia{}, err
+	}
+	if err := validateMediaInputs(prepareCtx, inputs, profile); err != nil {
+		return preparedMedia{}, err
+	}
+	return prepareSessionMediaWith(prepareCtx, sessions, profile, func(ctx context.Context, job mediaJob) error {
 		if profile == profileLight {
 			return prepareTabFrames(ctx, job, profile)
 		}
 		return prepareMedia(ctx, job, profile)
 	})
+}
+
+type mediaProbe struct {
+	Streams []struct {
+		Width       int    `json:"width"`
+		Height      int    `json:"height"`
+		AverageRate string `json:"avg_frame_rate"`
+	} `json:"streams"`
+	Format struct {
+		Duration string `json:"duration"`
+	} `json:"format"`
+}
+
+func validateMediaInputs(ctx context.Context, inputs []mediaInput, profile runProfile) error {
+	for _, input := range inputs {
+		paths := []string{input.video, input.audio}
+		seen := make(map[string]bool, len(paths))
+		for _, path := range paths {
+			if path == "" || seen[path] {
+				continue
+			}
+			seen[path] = true
+			info, err := os.Stat(path)
+			if err != nil {
+				return fmt.Errorf("inspect media source %q: %w", path, err)
+			}
+			if !info.Mode().IsRegular() {
+				return fmt.Errorf("media source %q is not a regular file", path)
+			}
+			if info.Size() <= 0 {
+				return fmt.Errorf("media source %q is empty", path)
+			}
+			if info.Size() > maxMediaSourceBytes {
+				return fmt.Errorf("media source %q exceeds the 2 GiB limit", path)
+			}
+			if isStillImage(strings.ToLower(filepath.Ext(path))) {
+				continue
+			}
+			probe, err := inspectMedia(ctx, path)
+			if err != nil {
+				return fmt.Errorf("inspect media duration %q: %w", path, err)
+			}
+			duration, err := strconv.ParseFloat(probe.Format.Duration, 64)
+			if err != nil || duration <= 0 {
+				return fmt.Errorf("media source %q has no valid duration", path)
+			}
+			if duration > maxMediaSourceDuration.Seconds() {
+				return fmt.Errorf("media source %q exceeds the 4 hour duration limit", path)
+			}
+			if profile == profileStandard && path == input.video && len(probe.Streams) > 0 {
+				if estimated := estimateY4MSize(probe.Streams[0].Width, probe.Streams[0].Height, probe.Streams[0].AverageRate, duration); estimated > maxPreparedVideoBytes {
+					return fmt.Errorf("standard media %q would need about %.1f GiB of temporary camera data; limit is 16 GiB", path, float64(estimated)/(1<<30))
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func inspectMedia(ctx context.Context, path string) (mediaProbe, error) {
+	var probe mediaProbe
+	command := exec.CommandContext(ctx, "ffprobe", "-v", "error", "-select_streams", "v:0",
+		"-show_entries", "stream=width,height,avg_frame_rate", "-show_entries", "format=duration", "-of", "json", path)
+	output, err := command.CombinedOutput()
+	if err != nil {
+		return probe, fmt.Errorf("ffprobe: %w %s", err, strings.TrimSpace(string(output)))
+	}
+	if err := json.Unmarshal(output, &probe); err != nil {
+		return probe, err
+	}
+	return probe, nil
+}
+
+func estimateY4MSize(width, height int, frameRate string, duration float64) int64 {
+	if width <= 0 || height <= 0 || duration <= 0 {
+		return 0
+	}
+	numerator, denominator, ok := strings.Cut(frameRate, "/")
+	if !ok {
+		return 0
+	}
+	num, numErr := strconv.ParseFloat(numerator, 64)
+	den, denErr := strconv.ParseFloat(denominator, 64)
+	if numErr != nil || denErr != nil || den <= 0 || num <= 0 {
+		return 0
+	}
+	rate := num / den
+	bytesPerFrame := float64(width)*float64(height)*1.5 + float64(len("FRAME\n"))
+	estimate := math.Ceil(bytesPerFrame * rate * duration)
+	if estimate > float64(math.MaxInt64) {
+		return math.MaxInt64
+	}
+	return int64(estimate)
 }
 
 func prepareSessionMediaWith(ctx context.Context, sessions []session, profile runProfile, prepare func(context.Context, mediaJob) error) (preparedMedia, error) {

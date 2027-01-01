@@ -18,8 +18,10 @@ import (
 )
 
 func TestPrepareStillImageWithAudio(t *testing.T) {
-	if _, err := exec.LookPath("ffmpeg"); err != nil {
-		t.Skip("ffmpeg not installed")
+	for _, tool := range []string{"ffmpeg", "ffprobe"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skip(tool + " not installed")
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -72,8 +74,10 @@ func TestPrepareStillImageWithAudio(t *testing.T) {
 }
 
 func TestPrepareLightVideoWithSharedTracks(t *testing.T) {
-	if _, err := exec.LookPath("ffmpeg"); err != nil {
-		t.Skip("ffmpeg not installed")
+	for _, tool := range []string{"ffmpeg", "ffprobe"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skip(tool + " not installed")
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -139,6 +143,57 @@ func TestPrepareLightVideoWithSharedTracks(t *testing.T) {
 	}
 	assertTabMedia(t, light.clipFor(original))
 	assertTabMedia(t, light.clipFor(differentVideo))
+}
+
+func TestValidateMediaRejectsOversizeAndLargeStandardOutput(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "oversized.mp4")
+	file, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Truncate(maxMediaSourceBytes + 1); err != nil {
+		file.Close()
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	input := mediaInput{video: path, audio: path}
+	if err := validateMediaInputs(context.Background(), []mediaInput{input}, profileLight); err == nil || !strings.Contains(err.Error(), "2 GiB limit") {
+		t.Fatalf("expected media size limit, got %v", err)
+	}
+	if got := estimateY4MSize(3840, 2160, "60/1", 60); got <= maxPreparedVideoBytes {
+		t.Fatalf("expected 4K60 standard media to exceed temporary size limit, got %d", got)
+	}
+	if got := estimateY4MSize(640, 480, "30/1", 60); got > maxPreparedVideoBytes {
+		t.Fatalf("expected 640x480 standard media to fit temporary size limit, got %d", got)
+	}
+}
+
+func TestWriteTestAudioNoiseIsExplicit(t *testing.T) {
+	for _, noiseEnabled := range []bool{false, true} {
+		path := filepath.Join(t.TempDir(), "test.wav")
+		if err := writeTestAudio(path, noiseEnabled); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.HasPrefix(data, []byte("RIFF")) || !bytes.Contains(data, []byte("WAVE")) {
+			t.Fatal("expected valid WAV header")
+		}
+		nonZero := false
+		for _, sample := range data[44:] {
+			if sample != 0 {
+				nonZero = true
+				break
+			}
+		}
+		if nonZero != noiseEnabled {
+			t.Fatalf("noiseEnabled=%t, audio contains noise=%t", noiseEnabled, nonZero)
+		}
+	}
 }
 
 func assertTabMedia(t *testing.T, payload string) {

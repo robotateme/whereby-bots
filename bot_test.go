@@ -77,6 +77,57 @@ log:
 	}
 }
 
+func TestConfigResourceLimits(t *testing.T) {
+	makeConfig := func(profile runProfile, count int) Config {
+		config := Config{Profile: profile}
+		config.Bot.Count = count
+		config.Bot.Nickname = "Test"
+		config.Bot.Room = "https://whereby.com/test-room"
+		config.Bot.Duration = time.Minute
+		config.Bot.JoinTimeout = time.Minute
+		config.Bot.KnockInterval = 5 * time.Second
+		return config
+	}
+
+	if _, err := makeConfig(profileStandard, maxStandardBots+1).sessions(); err == nil || !strings.Contains(err.Error(), "standard profile limit") {
+		t.Fatalf("expected standard bot limit, got %v", err)
+	}
+	if _, err := makeConfig(profileLight, maxLightBots+1).sessions(); err == nil || !strings.Contains(err.Error(), "light profile limit") {
+		t.Fatalf("expected light bot limit, got %v", err)
+	}
+
+	config := makeConfig(profileLight, 1)
+	config.Bot.Duration = maxBotDuration + time.Second
+	if _, err := config.sessions(); err == nil || !strings.Contains(err.Error(), "duration exceeds") {
+		t.Fatalf("expected session duration limit, got %v", err)
+	}
+	config.Bot.Duration = time.Minute
+	config.Bot.JoinTimeout = maxJoinTimeout + time.Second
+	if _, err := config.sessions(); err == nil || !strings.Contains(err.Error(), "join_timeout exceeds") {
+		t.Fatalf("expected join timeout limit, got %v", err)
+	}
+	config.Bot.JoinTimeout = time.Minute
+	config.Bot.KnockInterval = maxKnockInterval + time.Second
+	if _, err := config.sessions(); err == nil || !strings.Contains(err.Error(), "knock_interval exceeds") {
+		t.Fatalf("expected knock interval limit, got %v", err)
+	}
+}
+
+func TestConfigRejectsTestNoiseWithMedia(t *testing.T) {
+	config := Config{Profile: profileStandard}
+	config.Bot.Count = 1
+	config.Bot.Nickname = "Test"
+	config.Bot.Room = "https://whereby.com/test-room"
+	config.Bot.Duration = time.Minute
+	config.Bot.JoinTimeout = time.Minute
+	config.Bot.KnockInterval = 5 * time.Second
+	config.Media.File = "clip.mp4"
+	config.Media.TestNoise = true
+	if _, err := config.sessions(); err == nil || !strings.Contains(err.Error(), "media.test_noise") {
+		t.Fatalf("expected test noise/media conflict, got %v", err)
+	}
+}
+
 func TestBotOverrides(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	const yaml = `bot:

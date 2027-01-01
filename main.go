@@ -13,6 +13,9 @@ import (
 	"syscall"
 )
 
+var buildVersion = "dev"
+var buildCommit = "unknown"
+
 func launchConfig() (Config, string, error) {
 	exe, err := os.Executable()
 	if err != nil {
@@ -47,7 +50,7 @@ func execute(ctx context.Context, config Config, base string, log *slog.Logger) 
 			return err
 		}
 	}
-	sessions, testMediaDir, err := addTestCameraFallback(sessions)
+	sessions, testMediaDir, err := addTestCameraFallback(sessions, config.Media.TestNoise)
 	if err != nil {
 		if testMediaDir != "" {
 			err = errors.Join(err, os.RemoveAll(testMediaDir))
@@ -93,5 +96,9 @@ func exitCode() int {
 }
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "-version" {
+		fmt.Printf("whereby-bots %s (%s)\n", buildVersion, buildCommit)
+		return
+	}
 	os.Exit(exitCode())
 }

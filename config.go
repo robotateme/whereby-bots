@@ -20,6 +20,13 @@ type runProfile string
 const (
 	profileStandard runProfile = "standard"
 	profileLight    runProfile = "light"
+
+	maxStandardBots  = 16
+	maxLightBots     = 50
+	maxBotDuration   = 24 * time.Hour
+	maxJoinTimeout   = 24 * time.Hour
+	maxJoinInterval  = 10 * time.Minute
+	maxKnockInterval = 5 * time.Minute
 )
 
 type BotSettings struct {
@@ -64,9 +71,10 @@ type botOverride struct {
 }
 
 type mediaConfig struct {
-	File  string
-	Video string
-	Audio string
+	File      string
+	Video     string
+	Audio     string
+	TestNoise bool `yaml:"test_noise"`
 }
 
 type mediaOverride struct {
@@ -160,8 +168,18 @@ func (c Config) sessions() ([]session, error) {
 	if bot.Count <= 0 {
 		return nil, errors.New("count must be positive")
 	}
+	maxBots := maxStandardBots
+	if c.Profile == profileLight {
+		maxBots = maxLightBots
+	}
+	if bot.Count > maxBots {
+		return nil, fmt.Errorf("count %d exceeds the %s profile limit of %d bots", bot.Count, profileName(c.Profile), maxBots)
+	}
 	if bot.JoinInterval < 0 {
 		return nil, errors.New("join_interval must be zero or positive")
+	}
+	if bot.JoinInterval > maxJoinInterval {
+		return nil, fmt.Errorf("join_interval exceeds %s", maxJoinInterval)
 	}
 	for index := range c.BotOverrides {
 		if index < 1 || index > bot.Count {
@@ -171,6 +189,9 @@ func (c Config) sessions() ([]session, error) {
 	defaultMedia, err := c.Media.input()
 	if err != nil {
 		return nil, err
+	}
+	if c.Media.TestNoise && defaultMedia != (mediaInput{}) {
+		return nil, errors.New("media.test_noise can only be enabled when no media source is configured")
 	}
 
 	var sessions []session
@@ -190,7 +211,16 @@ func (c Config) sessions() ([]session, error) {
 		}
 		if strings.TrimSpace(settings.Nickname) == "" || strings.ContainsAny(settings.Nickname, "\r\n\x00") ||
 			settings.Duration <= 0 || settings.JoinTimeout <= 0 || settings.KnockInterval <= 0 {
-			return nil, fmt.Errorf("bot %d: check nickname, duration, join_timeout and knock_interval", index)
+			return nil, fmt.Errorf("bot %d: nickname, duration, join_timeout and knock_interval must be set to valid positive values", index)
+		}
+		if settings.Duration > maxBotDuration {
+			return nil, fmt.Errorf("bot %d: duration exceeds %s", index, maxBotDuration)
+		}
+		if settings.JoinTimeout > maxJoinTimeout {
+			return nil, fmt.Errorf("bot %d: join_timeout exceeds %s", index, maxJoinTimeout)
+		}
+		if settings.KnockInterval > maxKnockInterval {
+			return nil, fmt.Errorf("bot %d: knock_interval exceeds %s", index, maxKnockInterval)
 		}
 		if index > 1 && override.Nickname == nil {
 			settings.Nickname = fmt.Sprintf("%s %d", settings.Nickname, index)
@@ -209,4 +239,11 @@ func (c Config) sessions() ([]session, error) {
 		})
 	}
 	return sessions, nil
+}
+
+func profileName(profile runProfile) string {
+	if profile == "" {
+		return string(profileStandard)
+	}
+	return string(profile)
 }
