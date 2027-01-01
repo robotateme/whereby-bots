@@ -3,7 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:file_selector/file_selector.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 const _canvas = Color(0xFF0B0E13);
 const _panel = Color(0xFF121720);
@@ -107,6 +107,7 @@ class _ControlDashboardState extends State<ControlDashboard> {
   bool _lowData = false;
   bool _rejoin = false;
   bool _waitForRoom = false;
+  bool _testNoise = false;
   Process? _process;
   bool _starting = false;
   String _status = 'Готов к запуску';
@@ -217,7 +218,7 @@ class _ControlDashboardState extends State<ControlDashboard> {
     ];
     final mediaPath = _media.text.trim();
     if (mediaPath.isEmpty) {
-      lines.addAll(['media:', '  file: ""']);
+      lines.addAll(['media:', '  file: ""', '  test_noise: $_testNoise']);
     } else if (_audio.text.trim().isNotEmpty) {
       lines.addAll([
         'media:',
@@ -678,8 +679,17 @@ class _ControlDashboardState extends State<ControlDashboard> {
           ),
           const SizedBox(height: 4),
           const Text(
-              'Видео со встроенным звуком или пара видео + аудио. Пустые поля включают зелёную камеру и громкий шум.',
+              'Видео со встроенным звуком или пара видео + аудио. Пустые поля включают зелёную камеру и тихий микрофон.',
               style: TextStyle(color: _muted, fontSize: 10)),
+          if (_media.text.trim().isEmpty && _audio.text.trim().isEmpty) ...[
+            const Divider(height: 22, color: _line),
+            _SwitchRow(
+                title: 'Громкий тестовый шум в микрофоне',
+                subtitle: 'Включать белый шум вместо тишины',
+                value: _testNoise,
+                enabled: !_running,
+                onChanged: (value) => setState(() => _testNoise = value)),
+          ],
         ]),
       );
 
@@ -951,7 +961,7 @@ class _TopBar extends StatelessWidget {
                   boxShadow: running
                       ? [
                           BoxShadow(
-                              color: _accent.withOpacity(.55), blurRadius: 9)
+                              color: _accent.withValues(alpha: .55), blurRadius: 9)
                         ]
                       : [])),
           const SizedBox(width: 9),
@@ -1052,7 +1062,7 @@ class _StatCard extends StatelessWidget {
               width: 39,
               height: 39,
               decoration: BoxDecoration(
-                  color: tint.withOpacity(.10),
+                  color: tint.withValues(alpha: .10),
                   borderRadius: BorderRadius.circular(12)),
               child: Icon(icon, size: 19, color: tint)),
           const SizedBox(width: 12),
@@ -1295,7 +1305,7 @@ class _GreenPreview extends StatelessWidget {
                   borderRadius: BorderRadius.circular(10),
                   boxShadow: [
                     BoxShadow(
-                        color: const Color(0xFF00D36F).withOpacity(.14),
+                        color: const Color(0xFF00D36F).withValues(alpha: .14),
                         blurRadius: 24)
                   ]),
               child: const Center(
